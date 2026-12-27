@@ -22,13 +22,17 @@ Defaults for new projects: shared CI, independent Claude PR review, and PR and c
    ```
 4. Create a review token with `claude setup-token` and keep it in a password manager. Each project repo needs it as a secret, because personal GitHub accounts have no account-wide Actions secrets.
 
-For cloud sessions, run `scripts/package-skill.sh` and upload the zip as a skill on claude.ai.
+### Phone and web sessions
+
+These run in the cloud and don't see plugins installed on your computer. From a Claude Code session with this repo, ask Claude to save `plugins/dev-standards` to your claude.ai account. That copy doesn't follow this repo, so ask again after changing the skill or its templates. Workflow changes don't need it.
 
 ## Use
 
 ```
 /dev-standards:new-project a Go service called billing-api
 ```
+
+You can also ask in plain words: "use the new-project skill to start a Go service called billing-api".
 
 It also works on existing repos: it adds missing files and never overwrites.
 

@@ -31,6 +31,7 @@ Run all of these before opening or updating a PR. CI runs the same checks.
 - Fill in the PR template. Say what you tested and what you didn't.
 - Open as a draft while work is unfinished: `gh pr create --draft`.
 - Run `gh pr ready` when it's finished. That starts an independent Claude review.
+- In Claude cloud sessions `gh pr` commands are blocked: open PRs with `gh api`, and ask the user to tap "Ready for review".
 - Fix each review finding or reply saying why not. Don't resolve one silently.
 - New pushes don't trigger another review. After large changes, run `gh pr ready --undo`, then `gh pr ready`.
 - Don't merge unless the user asks.

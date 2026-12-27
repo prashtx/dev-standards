@@ -1,12 +1,13 @@
 ---
 name: new-project
 description: Create a new GitHub repo, or bring an existing one up to standard, with CI, independent Claude PR review, AGENTS.md and PR conventions. Use only when the user explicitly asks to start or set up a project this way.
-disable-model-invocation: true
 ---
 
 # New project
 
 `SKILL_DIR` below is the directory holding this file. Request: $ARGUMENTS
+
+**In a cloud session** (including any started from a phone), read "Cloud sessions" at the end first. It replaces some of the commands below.
 
 ## 1. Settle the inputs
 
@@ -28,7 +29,7 @@ Make the app first so generators run in an empty directory, then scaffold. Use c
 Then, in the project directory:
 
 ```sh
-"$SKILL_DIR/scripts/scaffold.sh" --type <type> --name <name> --owner <owner>
+bash "$SKILL_DIR/scripts/scaffold.sh" --type <type> --name <name> --owner <owner>
 ```
 
 It never changes existing files; it lists them as `kept`. Merge anything useful into those by hand, especially `.gitignore`. If the app is in a subdirectory, add `working-directory` under `with:` in the CI file.
@@ -55,11 +56,11 @@ gh secret set CLAUDE_CODE_OAUTH_TOKEN --repo <owner>/<name>
 
 They get the token from `claude setup-token` and can reuse it across repos. Confirm with `gh secret list --repo <owner>/<name>`.
 
-Then run `"$SKILL_DIR/scripts/configure-repo.sh" <owner>/<name> <type>...`. Exit code 3 means `main` isn't protected: tell the user, and don't change the repo's visibility to get around it.
+Then run `bash "$SKILL_DIR/scripts/configure-repo.sh" <owner>/<name> <type>...`. Exit code 3 means `main` isn't protected: tell the user, and don't change the repo's visibility to get around it.
 
 ## 5. Prove it works
 
-1. On a branch, write a short README and open a **draft** PR.
+1. On a branch, write a short README and open a **draft** PR. If GitHub refuses drafts for this repo (a plan limit on some private repos), open a normal one, skip steps 2 and 3, and check that the review runs.
 2. Check that CI runs and the Claude review is skipped.
 3. Run `gh pr ready`, then check that the review runs and posts a comment.
 4. Leave the merge to the user.
@@ -67,3 +68,17 @@ Then run `"$SKILL_DIR/scripts/configure-repo.sh" <owner>/<name> <type>...`. Exit
 If a workflow can't be found, `dev-standards` is private and not shared; its README has the fix. Read failed logs with `gh run view --log-failed`.
 
 Finish by reporting the repo and PR links, what passed, and anything skipped or left for the user.
+
+## Cloud sessions
+
+The session's GitHub access covers only attached repos and pushes only branches. `gh pr` commands fail there because GraphQL is blocked. Use these instead, and don't look for ways around a refusal:
+
+- **Owner**: if `gh api user` fails, get it from the `list_repos` tool or ask.
+- **Create the repo**: build and commit the project locally first. Then call `offer_new_repository`, tell the user to leave the repo empty, and end the turn. Once it exists, attach it with `add_repo` (push access), add it as `origin` of the local project and push `main`. Don't clone over the local project.
+- **Review secret**: ask the user to add `CLAUDE_CODE_OAUTH_TOKEN` in the browser at `https://github.com/<owner>/<name>/settings/secrets/actions/new`. Creating the token needs a computer once; after that it comes from their password manager. You may not be able to check that the secret exists, so take their word for it.
+- **Repo settings**: try `configure-repo.sh` once. If it's refused, give the user the command to run later on a computer, and say that `main` isn't protected until then.
+- **Open a draft PR**: `gh api repos/<owner>/<name>/pulls -f title=... -f head=... -f base=main -f body=... -F draft=true`
+- **Mark it ready**: ask the user to tap "Ready for review" on the PR page, unless a GitHub tool in the session can do it.
+- **Check results**: `gh api repos/<owner>/<name>/actions/runs`
+
+Xcode is never available there, and the Android SDK usually isn't. For those projects, CI on the first PR is the first real build: say so.
