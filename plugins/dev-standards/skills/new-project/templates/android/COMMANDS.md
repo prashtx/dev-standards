@@ -1,0 +1,4 @@
+- Lint: `./gradlew lintDebug`
+- Unit tests: `./gradlew testDebugUnitTest`
+- Build: `./gradlew assembleDebug`
+- Install on a connected device: `./gradlew installDebug`

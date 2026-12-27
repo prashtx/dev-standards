@@ -1,0 +1,5 @@
+{
+  "name": "dev-standards",
+  "description": "Set up new repos with CI, independent Claude PR review and PR conventions",
+  "author": { "name": "dev-standards" }
+}

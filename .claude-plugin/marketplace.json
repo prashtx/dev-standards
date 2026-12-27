@@ -1,0 +1,12 @@
+{
+  "name": "dev-standards",
+  "description": "Shared defaults for new projects",
+  "owner": { "name": "dev-standards" },
+  "plugins": [
+    {
+      "name": "dev-standards",
+      "source": "./plugins/dev-standards",
+      "description": "Set up new repos with CI, independent Claude PR review and PR conventions"
+    }
+  ]
+}

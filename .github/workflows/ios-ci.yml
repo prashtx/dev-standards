@@ -1,0 +1,76 @@
+name: iOS CI
+# macOS minutes are expensive on private repos, so the build is skipped for
+# draft PRs and for changes that only touch Markdown. This is done with a job
+# condition, not a `paths` filter: a skipped job satisfies a required check,
+# while a workflow that never starts leaves the PR waiting forever.
+on:
+  workflow_call:
+    inputs:
+      scheme:
+        type: string
+        required: true
+      working-directory:
+        description: Directory containing project.yml or the Xcode project
+        type: string
+        default: "."
+      runner:
+        type: string
+        default: macos-latest
+permissions:
+  contents: read
+jobs:
+  changes:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.diff.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # On pull_request, HEAD is the merge commit, so HEAD^1 is the base.
+          if [ "$EVENT" = pull_request ] && git diff --quiet HEAD^1 HEAD -- . ':(exclude)*.md'; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+  build:
+    needs: changes
+    if: ${{ needs.changes.outputs.build == 'true' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Generate Xcode project
+        run: |
+          if [ -f project.yml ]; then
+            command -v xcodegen >/dev/null || brew install xcodegen
+            xcodegen generate
+          fi
+      - name: Build and test
+        env:
+          SCHEME: ${{ inputs.scheme }}
+        run: |
+          # Simulator names change between runner images; take any iPhone.
+          udid=$(xcrun simctl list devices available -j | jq -r '
+            [.devices | to_entries[] | select(.key | contains("iOS")) | .value[]
+             | select(.name | startswith("iPhone"))] | last | .udid // empty')
+          [ -n "$udid" ] || { echo "::error::No iPhone simulator on this runner"; exit 1; }
+          xcodebuild test -scheme "$SCHEME" -destination "id=$udid" \
+            -resultBundlePath "$RUNNER_TEMP/tests.xcresult" CODE_SIGNING_ALLOWED=NO
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-test-results
+          path: ${{ runner.temp }}/tests.xcresult
+          if-no-files-found: ignore
+          retention-days: 7

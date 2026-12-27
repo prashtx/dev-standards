@@ -1,0 +1,13 @@
+name: CI (android)
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-android-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  android:
+    uses: __STANDARDS__/.github/workflows/android-ci.yml@v1

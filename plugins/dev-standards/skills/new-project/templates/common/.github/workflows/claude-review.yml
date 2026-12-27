@@ -1,0 +1,16 @@
+name: Claude review
+# Add `synchronize` to types to review every push (uses more of your Claude plan).
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  claude:
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: __STANDARDS__/.github/workflows/claude-review.yml@v1
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

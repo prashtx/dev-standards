@@ -1,0 +1,16 @@
+name: CI (ios)
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-ios-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  ios:
+    uses: __STANDARDS__/.github/workflows/ios-ci.yml@v1
+    with:
+      scheme: __NAME__

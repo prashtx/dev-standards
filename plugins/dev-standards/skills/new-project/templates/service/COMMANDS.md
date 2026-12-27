@@ -1,0 +1,5 @@
+- Run: `go run ./cmd/server` (set `PORT` to change the default of 8080)
+- Lint: `golangci-lint run`
+- Test: `go test -race ./...`
+- Build: `go build ./...`
+- Tidy modules: `go mod tidy`

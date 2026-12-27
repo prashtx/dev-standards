@@ -1,0 +1,6 @@
+- Install: `npm ci`
+- Run: `npm run dev`
+- Lint: `npm run lint`
+- Typecheck: `npm run typecheck`
+- Test: `npm test`
+- Build: `npm run build`
