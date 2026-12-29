@@ -43,6 +43,7 @@ case $method:$rest in
     esac ;;
   GET:actions/secrets*) if [[ -e $d/secret-name ]]; then jq -R '{secrets: [{name: .}]}' "$d/secret-name"; else echo '{"secrets":[]}'; fi | out ;;
   GET:pulls*) if [[ -e $d/pr ]]; then jq -n '[{html_url: "https://example.test/pr/1"}]'; else echo '[]'; fi | out ;;
+  GET:commits/*/check-runs) jq -n --arg c "${CHECKS:-success}" '{check_runs: [{name: "test", conclusion: $c}]}' | out ;;
   POST:pulls) printf '%s\n' "${fields[@]}" > "$d/pr"; echo '{"html_url":"https://example.test/pr/1"}' | out ;;
   *) echo "fake gh: unexpected: $method $path" >&2; exit 64 ;;
 esac

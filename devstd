@@ -110,11 +110,15 @@ cmd_install() {
 
 cmd_release() {
   need git gh
-  local from to
+  local from to pending
   hub_git -C "$ROOT" fetch -q origin refs/heads/main || die "couldn't fetch main"
   to=$(git -C "$ROOT" rev-parse FETCH_HEAD)
   from=$(git -C "$ROOT" ls-remote origin refs/tags/v1 | cut -f1)
   if [[ $from == "$to" ]]; then echo "v1 is already at main (${to:0:7})"; return; fi
+  pending=$(gh api "repos/$(standards_repo)/commits/$to/check-runs" --jq '
+    .check_runs[] | select([.conclusion] | inside(["success", "skipped", "neutral"]) | not)
+    | "  \(.name): \(.conclusion // .status)"') || die "couldn't read the checks on main"
+  [[ -z $pending ]] || die "main's checks haven't passed, so v1 was not moved:"$'\n'"$pending"
   hub_git -C "$ROOT" push -q --force origin "$to:refs/tags/v1" || die "couldn't push the tag"
   echo "v1 moved from ${from:0:7} to ${to:0:7}"
 }
@@ -312,37 +316,49 @@ ruleset_id() {
   gh api "repos/$1/rulesets" 2>"$TMP/err" | jq -r --arg n "$RULESET" '[.[] | select(.name == $n) | .id][0] // empty' 2>/dev/null
 }
 
-ruleset_checks() { # REPO ID
-  gh api "repos/$1/rulesets/$2" --jq '.rules[] | select(.type == "required_status_checks")
-    | .parameters.required_status_checks[].context'
-}
+RULESET_CHECKS='[.rules[] | select(.type == "required_status_checks")
+  | .parameters.required_status_checks[].context] | .[]'
 
 missing_lines() { grep -vxF -f <(printf '%s\n' "$2") <<<"$1" | sed '/^$/d' || true; }
 
 protect_main() { # REPO WANTED
-  local repo=$1 wanted=$2 id have='' body method=POST path=repos/$1/rulesets
+  local repo=$1 wanted=$2 id current missing body method=POST path=repos/$1/rulesets
   if ! id=$(ruleset_id "$repo"); then
     cat "$TMP/err" >&2
     return 1
   fi
   if [[ -n $id ]]; then
-    have=$(ruleset_checks "$repo" "$id") || return 1
-    if [[ -z $(missing_lines "$wanted" "$have") ]]; then echo "  ok    main is protected"; return 0; fi
+    # Only add missing checks, so any other rule the user has changed is kept.
     method=PUT path=$path/$id
+    current=$(gh api "$path") || return 1
+    missing=$(missing_lines "$wanted" "$(jq -r "$RULESET_CHECKS" <<<"$current")")
+    if [[ -z $missing ]]; then echo "  ok    main is protected"; return 0; fi
+    body=$(jq --arg add "$missing" '
+      ($add | split("\n") | map({context: .})) as $new
+      | {name, target, enforcement, bypass_actors, conditions, rules}
+      | with_entries(select(.value != null))
+      | if any(.rules[]; .type == "required_status_checks") then
+          .rules |= map(if .type == "required_status_checks"
+            then .parameters.required_status_checks += $new else . end)
+        else
+          .rules += [{type: "required_status_checks", parameters: {
+            strict_required_status_checks_policy: false, required_status_checks: $new}}]
+        end' <<<"$current") || return 1
+  else
+    body=$(jq -Rn --arg n "$RULESET" '
+      [inputs | select(. != "") | {context: .}] as $checks |
+      { name: $n, target: "branch", enforcement: "active",
+        conditions: {ref_name: {include: ["~DEFAULT_BRANCH"], exclude: []}},
+        rules: [
+          {type: "deletion"}, {type: "non_fast_forward"},
+          {type: "pull_request", parameters: {
+            required_approving_review_count: 0, dismiss_stale_reviews_on_push: false,
+            require_code_owner_review: false, require_last_push_approval: false,
+            required_review_thread_resolution: false}},
+          {type: "required_status_checks", parameters: {
+            strict_required_status_checks_policy: false, required_status_checks: $checks}}
+        ]}' <<<"$wanted") || return 1
   fi
-  body=$(printf '%s\n%s\n' "$have" "$wanted" | jq -Rn --arg n "$RULESET" '
-    [inputs | select(. != "")] | unique | map({context: .}) as $checks |
-    { name: $n, target: "branch", enforcement: "active",
-      conditions: {ref_name: {include: ["~DEFAULT_BRANCH"], exclude: []}},
-      rules: [
-        {type: "deletion"}, {type: "non_fast_forward"},
-        {type: "pull_request", parameters: {
-          required_approving_review_count: 0, dismiss_stale_reviews_on_push: false,
-          require_code_owner_review: false, require_last_push_approval: false,
-          required_review_thread_resolution: false}},
-        {type: "required_status_checks", parameters: {
-          strict_required_status_checks_policy: false, required_status_checks: $checks}}
-      ]}')
   if ! gh api -X "$method" "$path" --input - --silent <<<"$body" 2>"$TMP/err"; then
     cat "$TMP/err" >&2
     return 1
@@ -499,7 +515,7 @@ cmd_check() {
   if merge_settings_ok "$REPO"; then note ok "merge settings"; else note "missing " "merge settings (devstd setup)"; fi
   if ! id=$(ruleset_id "$REPO"); then note "unknown " "main protection: $(head -n 1 "$TMP/err")"
   elif [[ -z $id ]]; then note "missing " "main protection (devstd setup)"
-  elif [[ -n $(missing_lines "$wanted" "$(ruleset_checks "$REPO" "$id")") ]]; then note outdated "required checks (devstd setup)"
+  elif [[ -n $(missing_lines "$wanted" "$(gh api "repos/$REPO/rulesets/$id" | jq -r "$RULESET_CHECKS")") ]]; then note outdated "required checks (devstd setup)"
   else note ok "main protection"; fi
   has_secret "$REPO" || rc=$?
   case $rc in

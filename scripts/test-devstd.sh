@@ -34,13 +34,23 @@ hasnt "$(<"$FAKE/log")" "sk-ant-oat-abc"
 has "$(<"$FAKE/log")" "gh repo create octo/svc --private"
 has "$(git -C "$G/svc.git" log -1 --format=%ae)" "7+octo@users.noreply.github.com"
 hasnt "$(git -C "$G/svc.git" log -1 --format=%B)" "skip ci"
-[[ $(jq -c '[.rules[] | .parameters.required_status_checks // [] | .[].context]' "$G/svc.git/ruleset") == '["pr-title / check","service / build"]' ]] || fail "wrong checks"
+[[ $(jq -c '[.rules[] | .parameters.required_status_checks // [] | .[].context]' "$G/svc.git/ruleset") == '["service / build","pr-title / check"]' ]] || fail "wrong checks"
 
 # check is clean, setup and upgrade have nothing to do
 run check svc; want 0
 run setup octo/svc; want 0; hasnt "$out" "done"
 run upgrade svc; want 0; has "$out" "up to date"
 run new svc --type service; want 1; has "$out" "already has code"
+
+# adding a check keeps the user's own protection rules
+jq '.bypass_actors = [{actor_id: 5}] | .rules += [{type: "required_signatures"}]
+  | (.rules[] | select(.type == "pull_request").parameters.required_approving_review_count) = 1
+  | (.rules[] | select(.type == "required_status_checks").parameters)
+    |= (.strict_required_status_checks_policy = true | .required_status_checks = [{context: "mine", integration_id: 3}])' \
+  "$G/svc.git/ruleset" > "$T/custom"; cp "$T/custom" "$G/svc.git/ruleset"
+run setup svc; want 0; has "$out" "done  main protected"
+diff <(jq -S '(.rules[] | select(.type == "required_status_checks").parameters.required_status_checks) += [{context: "service / build"}, {context: "pr-title / check"}]' "$T/custom") \
+  <(jq -S . "$G/svc.git/ruleset") || fail "changed the user's protection rules"
 
 # new for a type with no starter app; empty repo made by hand; no terminal; free plan
 git init -q --bare -b main "$G/web.git"
@@ -101,6 +111,9 @@ git clone -q "$G/dev-standards.git" "$HOME/.dev-standards"
 "$HOME/.dev-standards/devstd" install >/dev/null
 d=$HOME/.local/bin/devstd
 [[ $("$d" release) == "v1 moved from  to "* ]] || fail "release"
+echo >> "$s/devstd"; c commit -qam failing; c push -q origin main
+if o=$(CHECKS=failure "$d" release 2>&1); then fail "released with failing checks"; fi
+has "$o" "test: failure"
 sed -i 's/^Usage:/Usage v2:/' "$s/devstd"; c commit -qam two; c push -q origin main
 "$d" release >/dev/null
 has "$("$d" check svc 2>&1 || true)" "octo/svc"

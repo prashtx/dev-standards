@@ -74,4 +74,4 @@ Run `scripts/test.sh`, open a PR, and merge it. Then make it live for every repo
 devstd release
 ```
 
-That moves the `v1` tag to `main`. Workflow changes apply at once; template changes reach a repo when you run `devstd upgrade` on it. For a breaking workflow change, tag `v2` and move repos one at a time.
+That moves the `v1` tag to `main`, if `main`'s checks have passed. Workflow changes apply at once; template changes reach a repo when you run `devstd upgrade` on it. For a breaking workflow change, tag `v2` and move repos one at a time.
