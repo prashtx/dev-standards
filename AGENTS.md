@@ -1,8 +1,11 @@
 # dev-standards
 
-Shared workflows and the `new-project` skill. See `README.md`.
+Shared workflows, the `devstd` command and the `new-project` skill. See `README.md`.
 
-- Run `scripts/test.sh` before committing. It needs `actionlint` and Go.
-- Project repos call the workflows at `@v1`. Renaming a workflow, job or input breaks them, and job names are also required check names in `configure-repo.sh`.
+- Run `scripts/test.sh` before committing. It needs `actionlint`, Go and `jq`.
+- Project repos call the workflows at `@v1`. Renaming a workflow, job or input breaks them, and job names are also required check names in `devstd`.
 - Pass PR-controlled values (titles, branch names) to shell through `env`, never `${{ }}` inside `run`.
+- Put setup steps in `devstd`, not in the skill, so both always match.
+- `devstd` must run in Termux: Bash, `git`, `gh` and `jq` only, and no hardcoded `/tmp`.
+- `scripts/fake-gh` stands in for GitHub in tests. Extend it when `devstd` makes a new kind of request.
 - Commit messages follow Conventional Commits.

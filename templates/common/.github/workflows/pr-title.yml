@@ -1,4 +1,5 @@
 name: PR title
+# Managed by dev-standards: `devstd upgrade` replaces this file.
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]

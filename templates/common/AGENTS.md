@@ -8,6 +8,7 @@ __COMMANDS__
 
 Run all of these before opening or updating a PR. CI runs the same checks.
 
+<!-- dev-standards:start (replaced by `devstd upgrade`; put project rules outside this section) -->
 ## Working in this repo
 
 - Never commit to `main`. Branch as `<type>/<short-description>`, e.g. `feat/login-form`.
@@ -35,3 +36,4 @@ Run all of these before opening or updating a PR. CI runs the same checks.
 - Fix each review finding or reply saying why not. Don't resolve one silently.
 - New pushes don't trigger another review. After large changes, run `gh pr ready --undo`, then `gh pr ready`.
 - Don't merge unless the user asks.
+<!-- dev-standards:end -->
