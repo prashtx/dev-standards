@@ -19,8 +19,7 @@ Usage:
 
 TYPE is service, webapp, android or ios. REPO is NAME (yours) or OWNER/NAME.
 For a repo with its own way of working, use: devstd upgrade REPO --type legacy
-It gets only the Claude review and claude-ready workflows, and setup leaves its
-merge settings and main protection alone.
+The only files it gets are the Claude review and claude-ready workflows.
 U
 }
 
@@ -387,13 +386,16 @@ protect_main() { # REPO WANTED
             required_review_thread_resolution: false}},
           {type: "required_status_checks", parameters: {
             strict_required_status_checks_policy: false, required_status_checks: $checks}}
-        ]}' <<<"$wanted") || return 1
+        ]}
+      # Legacy repos have no checks of ours, and GitHub needs at least one in this rule.
+      | if $checks == [] then .rules |= map(select(.type != "required_status_checks")) else . end' <<<"$wanted") || return 1
   fi
   if ! gh api -X "$method" "$path" --input - --silent <<<"$body" 2>"$TMP/err"; then
     cat "$TMP/err" >&2
     return 1
   fi
-  echo "  done  main protected: PRs and passing checks required"
+  if [[ -n $wanted ]]; then echo "  done  main protected: PRs and passing checks required"
+  else echo "  done  main protected: PRs required"; fi
 }
 
 has_secret() { # REPO NAME; 0 set, 1 not set, 2 can't tell
@@ -486,14 +488,11 @@ setup_one() { # REPO ROTATE_TOKEN ROTATE_ROUTINE
   if [[ $repo == "$(standards_repo)" ]]; then
     warn "$repo is where the shared files come from; there is nothing to set up"
     return 1
-  elif is_legacy "$files"; then
-    echo "  skip  merge settings and main protection (legacy repo)"
-  elif ! has_our_ci "$files"; then
+  elif ! has_our_ci "$files" && ! is_legacy "$files"; then
     warn "$repo has no dev-standards workflows yet. Run: devstd upgrade $repo --type TYPE, merge the PR, then run setup again"
     return 1
-  else
-    configure_merging "$repo" "$wanted" || failed=1
   fi
+  configure_merging "$repo" "$wanted" || failed=1
   if grep -qx claude-review.yml <<<"$files"; then
     set_review_secret "$repo" "$2" || { warn "review secret not saved, so Claude reviews will fail"; failed=1; }
   fi
@@ -603,15 +602,11 @@ cmd_check() {
 
   files=$(workflow_files "$REPO")
   wanted=$(wanted_checks "$files")
-  if is_legacy "$files"; then
-    echo "  skip     merge settings and main protection (legacy repo)"
-  else
-    if merge_settings_ok "$REPO"; then note ok "merge settings"; else note "missing " "merge settings (devstd setup)"; fi
-    if ! id=$(ruleset_id "$REPO"); then note "unknown " "main protection: $(head -n 1 "$TMP/err")"
-    elif [[ -z $id ]]; then note "missing " "main protection (devstd setup)"
-    elif [[ -n $(missing_lines "$wanted" "$(gh api "repos/$REPO/rulesets/$id" | jq -r "$RULESET_CHECKS")") ]]; then note outdated "required checks (devstd setup)"
-    else note ok "main protection"; fi
-  fi
+  if merge_settings_ok "$REPO"; then note ok "merge settings"; else note "missing " "merge settings (devstd setup)"; fi
+  if ! id=$(ruleset_id "$REPO"); then note "unknown " "main protection: $(head -n 1 "$TMP/err")"
+  elif [[ -z $id ]]; then note "missing " "main protection (devstd setup)"
+  elif [[ -n $(missing_lines "$wanted" "$(gh api "repos/$REPO/rulesets/$id" | jq -r "$RULESET_CHECKS")") ]]; then note outdated "required checks (devstd setup)"
+  else note ok "main protection"; fi
   has_secret "$REPO" "$SECRET" || rc=$?
   case $rc in
     0) note ok "review secret" ;;

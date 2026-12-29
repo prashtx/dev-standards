@@ -111,7 +111,7 @@ b=$(git -C "$G/old.git" for-each-ref --format='%(refname:short)' 'refs/heads/cho
 [[ $(git -C "$G/old.git" show "$b:AGENTS.md" | head -1) == "# Mine" ]] || fail "lost AGENTS.md"
 [[ $(git -C "$G/old.git" show "$b:go.mod") == "module x" ]] || fail "changed go.mod"
 
-# legacy: only the two Claude workflows, and no opinion on how the repo is run
+# legacy: only the two Claude workflows, plus merge settings and protection
 git init -q --bare -b main "$G/js.git"; w=$T/js; git clone -q "$G/js.git" "$w" 2>/dev/null
 mkdir -p "$w/.github/workflows"; echo "on: push" > "$w/.github/workflows/ci-test.yml"; echo "# Mine" > "$w/CLAUDE.md"
 git -C "$w" add -A; git -C "$w" -c user.name=t -c user.email=t@t commit -qm i; git -C "$w" push -q origin HEAD:main
@@ -122,12 +122,19 @@ b=$(git -C "$G/js.git" for-each-ref --format='%(refname:short)' 'refs/heads/chor
 ! git -C "$G/js.git" grep -qE '__[A-Z]+__' "$b" || fail "unfilled placeholder in legacy"
 has "$(<"$G/js.git/pr")" "only the"
 git -C "$G/js.git" update-ref refs/heads/main "$b"; rm "$G/js.git/pr"
-run_tty "sk-ant-oat-js|$fire|sk-ant-oat-fire" setup js; want 0; has "$out" "legacy repo"
-[[ ! -e $G/js.git/settings && ! -e $G/js.git/ruleset ]] || fail "legacy setup changed merging"
+run_tty "sk-ant-oat-js|$fire|sk-ant-oat-fire" setup js; want 0
+has "$out" "done  merge settings"; has "$out" "main protected: PRs required"
+[[ $(jq -c '[.rules[].type]' "$G/js.git/ruleset") == '["deletion","non_fast_forward","pull_request"]' ]] || fail "wrong legacy rules"
+run setup js; want 0; hasnt "$out" "done"
 [[ $(<"$G/js.git/secrets/CLAUDE_ROUTINE_TOKEN") == sk-ant-oat-fire && -e $G/js.git/label ]] || fail "legacy setup incomplete"
 run check js; want 0
 run upgrade js; want 0; has "$out" "up to date"
 run upgrade js --type service; want 0; has "$out" "created  .github/workflows/ci-service.yml"
+b=$(git -C "$G/js.git" for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/heads/chore/*' | while read -r x; do
+  if git -C "$G/js.git" cat-file -e "$x:.github/workflows/ci-service.yml" 2>/dev/null; then echo "$x"; fi; done)
+git -C "$G/js.git" update-ref refs/heads/main "$b"
+run setup js; want 0
+[[ $(jq -c '[.rules[] | .parameters.required_status_checks // [] | .[].context]' "$G/js.git/ruleset") == '["service / build","pr-title / check"]' ]] || fail "checks not added when leaving legacy"
 run upgrade svc --type legacy; want 1; has "$out" "already has the full setup"
 run new js2 --type legacy; want 1
 

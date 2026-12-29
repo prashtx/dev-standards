@@ -35,7 +35,7 @@ Types are `service`, `webapp`, `android` and `ios`. Every command is safe to run
 
 - **New project:** run `devstd new`, then start a Claude Code session on the repo and describe the app.
 - **Existing repo:** run `devstd upgrade REPO --type TYPE`, merge the PR, then run `devstd setup REPO`.
-- **Existing repo you don't want restyled:** use `--type legacy` in the same way. It adds only the Claude review and `claude-ready` workflows. `setup` then handles their secrets and label, and leaves merge settings and `main` protection alone. To adopt the rest later, run `devstd upgrade REPO` with one of the other types.
+- **Existing repo you don't want restyled:** use `--type legacy` in the same way. The only files it adds are the Claude review and `claude-ready` workflows. `setup` then does the same as for any repo, except that `main` requires a PR but no particular checks. To require your own CI, add its checks to the "Protect main" ruleset on GitHub; `setup` keeps them. To adopt the rest later, run `devstd upgrade REPO` with one of the other types.
 - **New review token or routine:** run `devstd setup --rotate-token REPO...` or `--rotate-routine REPO...` with every repo that uses it.
 
 `main` can't be protected in private repos on GitHub's free plan. `setup` says so, and does the rest.
