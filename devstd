@@ -7,7 +7,9 @@ usage() {
   cat <<'U'
 Usage:
   devstd new REPO --type TYPE [--public]   Create a repo and set everything up
-  devstd setup REPO... [--rotate-token]    Merge settings, main protection, review secret
+  devstd setup REPO...                     Merge settings, main protection, secrets, label
+      --rotate-token                       Replace the review token that is already set
+      --rotate-routine                     Replace the claude-ready routine that is already set
   devstd upgrade REPO [--type TYPE]        Open a PR with the latest template files
   devstd check REPO                        Show what is missing; change nothing
   devstd scaffold --type TYPE --name NAME [--owner OWNER] [--dir DIR]
@@ -16,7 +18,6 @@ Usage:
   devstd release                           Point the v1 tag at main (affects every repo)
 
 TYPE is service, webapp, android or ios. REPO is NAME (yours) or OWNER/NAME.
---rotate-token replaces a review secret that is already set.
 U
 }
 
@@ -26,9 +27,11 @@ TEMPLATES=$ROOT/templates
 GIT_BASE=${DEVSTD_GIT_BASE:-https://github.com}
 SECRET=CLAUDE_CODE_OAUTH_TOKEN
 RULESET="Protect main"
+LABEL=claude-ready
+ROUTINES=https://claude.ai/code/routines
 # Files that `upgrade` replaces. Everything else in a project belongs to the project,
 # apart from the marked section of AGENTS.md.
-MANAGED=".github/pull_request_template.md .github/workflows/claude-review.yml .github/workflows/pr-title.yml"
+MANAGED=".github/pull_request_template.md .github/workflows/claude-ready.yml .github/workflows/claude-review.yml .github/workflows/pr-title.yml"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -366,34 +369,71 @@ protect_main() { # REPO WANTED
   echo "  done  main protected: PRs and passing checks required"
 }
 
-has_secret() { # REPO; 0 set, 1 not set, 2 can't tell
+has_secret() { # REPO NAME; 0 set, 1 not set, 2 can't tell
   local names
   names=$(gh api "repos/$1/actions/secrets?per_page=100" --jq '.secrets[].name' 2>/dev/null) || return 2
-  grep -qx "$SECRET" <<<"$names"
+  grep -qx "$2" <<<"$names"
 }
+
+ask() { # PROMPT [hidden]; sets ANSWER, fails if there is no terminal
+  { : </dev/tty; } 2>/dev/null || return 1
+  printf '  %s: ' "$1" >/dev/tty
+  if [[ -n ${2:-} ]]; then
+    IFS= read -rs ANSWER </dev/tty || true
+    echo >/dev/tty
+  else
+    IFS= read -r ANSWER </dev/tty || true
+  fi
+  ANSWER=${ANSWER//[[:space:]]/}
+}
+
+save_secret() { printf '%s' "$3" | gh secret set "$2" --repo "$1" >/dev/null; } # REPO NAME VALUE
+
+looks_like_token() { [[ $1 == sk-ant-oat* ]] || warn "that doesn't look like a token (sk-ant-oat...); saving it anyway"; }
 
 TOKEN=
-ask_token() {
-  [[ -z $TOKEN ]] || return 0
-  if ! { : </dev/tty; } 2>/dev/null; then warn "no terminal to ask for the review token"; return 1; fi
-  printf '  Paste your Claude setup token (hidden), then Enter: ' >/dev/tty
-  IFS= read -rs TOKEN </dev/tty || true
-  echo >/dev/tty
-  TOKEN=${TOKEN//[[:space:]]/}
-  [[ -n $TOKEN ]] || { warn "no token entered"; return 1; }
-  [[ $TOKEN == sk-ant-oat* ]] || warn "that doesn't look like a setup token (sk-ant-oat...); saving it anyway"
-}
-
-set_secret() { # REPO ROTATE
+set_review_secret() { # REPO ROTATE
   local rc=0
-  has_secret "$1" || rc=$?
+  has_secret "$1" "$SECRET" || rc=$?
   if [[ $rc == 0 && $2 == no ]]; then echo "  ok    review secret is set"; return 0; fi
-  ask_token || return 1
-  printf '%s' "$TOKEN" | gh secret set "$SECRET" --repo "$1" >/dev/null || return 1
+  if [[ -z $TOKEN ]]; then
+    ask "Paste your Claude setup token (hidden), then Enter" hidden || { warn "no terminal to ask for the review token"; return 1; }
+    [[ -n $ANSWER ]] || { warn "no token entered"; return 1; }
+    looks_like_token "$ANSWER"
+    TOKEN=$ANSWER
+  fi
+  save_secret "$1" "$SECRET" "$TOKEN" || return 1
   echo "  done  review secret saved"
 }
 
-setup_one() { # REPO ROTATE
+# The issue flow is optional, so leaving it off is not a failure.
+ROUTINE_URL='' ROUTINE_TOKEN='' ROUTINE_SKIPPED=
+set_routine() { # REPO ROTATE
+  local url=0 token=0
+  gh api "repos/$1/labels/$LABEL" --silent >/dev/null 2>&1 ||
+    gh api "repos/$1/labels" --silent -f name="$LABEL" -f color=D97757 -f description="Claude opens a PR for this issue" ||
+    { warn "couldn't create the $LABEL label"; return 1; }
+  has_secret "$1" CLAUDE_ROUTINE_URL || url=$?
+  has_secret "$1" CLAUDE_ROUTINE_TOKEN || token=$?
+  if [[ $url$token == 00 && $2 == no ]]; then echo "  ok    $LABEL issues are on"; return 0; fi
+  if [[ -z $ROUTINE_URL && -z $ROUTINE_SKIPPED ]]; then
+    ROUTINE_SKIPPED=yes
+    if ask "Routine Fire URL for $LABEL issues (Enter to skip)" && [[ -n $ANSWER ]]; then
+      [[ $ANSWER =~ ^https://api\.anthropic\.com/v1/claude_code/routines/trig_[A-Za-z0-9]+/fire$ ]] ||
+        { warn "that isn't a routine's Fire URL"; return 1; }
+      ROUTINE_URL=$ANSWER
+      ask "Paste the routine's token (hidden), then Enter" hidden || true
+      if [[ -z $ANSWER ]]; then ROUTINE_URL=; warn "no token entered"; return 1; fi
+      looks_like_token "$ANSWER"
+      ROUTINE_TOKEN=$ANSWER
+    fi
+  fi
+  if [[ -z $ROUTINE_URL ]]; then echo "  skip  $LABEL issues are off (no routine given)"; return 0; fi
+  save_secret "$1" CLAUDE_ROUTINE_URL "$ROUTINE_URL" && save_secret "$1" CLAUDE_ROUTINE_TOKEN "$ROUTINE_TOKEN" || return 1
+  echo "  done  $LABEL issues are on. Make sure the routine includes $1: $ROUTINES"
+}
+
+setup_one() { # REPO ROTATE_TOKEN ROTATE_ROUTINE
   local repo=$1 files wanted failed=0
   echo "$repo"
   gh api "repos/$repo" --silent 2>/dev/null || { warn "can't open $repo"; return 1; }
@@ -417,17 +457,21 @@ setup_one() { # REPO ROTATE
   protect_main "$repo" "$wanted" || {
     warn "main is NOT protected. Private repos need a paid GitHub plan for this"; failed=1; }
   if grep -qx claude-review.yml <<<"$files"; then
-    set_secret "$repo" "$2" || { warn "review secret not saved, so Claude reviews will fail"; failed=1; }
+    set_review_secret "$repo" "$2" || { warn "review secret not saved, so Claude reviews will fail"; failed=1; }
+  fi
+  if grep -qx claude-ready.yml <<<"$files"; then
+    set_routine "$repo" "$3" || { warn "$LABEL issues are not set up"; failed=1; }
   fi
   return "$failed"
 }
 
 cmd_setup() {
   need git gh jq
-  local rotate=no repos=() r failed=0
+  local rotate=no routine=no repos=() r failed=0
   while (($#)); do
     case $1 in
       --rotate-token) rotate=yes ;;
+      --rotate-routine) routine=yes ;;
       -*) die "unknown option $1" ;;
       *) repos+=("$1") ;;
     esac
@@ -436,7 +480,7 @@ cmd_setup() {
   ((${#repos[@]})) || die "which repo? For example: devstd setup hello-service"
   for r in "${repos[@]}"; do
     full_name "$r"
-    setup_one "$REPO" "$rotate" || failed=1
+    setup_one "$REPO" "$rotate" "$routine" || failed=1
   done
   if ((failed)); then echo "Finished, with the warnings above."; else echo "All set."; fi
   return "$failed"
@@ -493,7 +537,7 @@ Not tested locally. CI on this PR is the check.
 
 ## Notes for the reviewer
 
-This replaces the PR template, the review and PR title workflows, and the marked section of \`AGENTS.md\`. Check the diff for local edits you want to keep." --jq .html_url) || die "pushed $branch but couldn't open a PR"
+This replaces the PR template, the claude-ready, review and PR title workflows, and the marked section of \`AGENTS.md\`. Check the diff for local edits you want to keep." --jq .html_url) || die "pushed $branch but couldn't open a PR"
   echo "Opened $url"
   echo "After merging it, run: devstd setup $REPO"
 }
@@ -517,12 +561,16 @@ cmd_check() {
   elif [[ -z $id ]]; then note "missing " "main protection (devstd setup)"
   elif [[ -n $(missing_lines "$wanted" "$(gh api "repos/$REPO/rulesets/$id" | jq -r "$RULESET_CHECKS")") ]]; then note outdated "required checks (devstd setup)"
   else note ok "main protection"; fi
-  has_secret "$REPO" || rc=$?
+  has_secret "$REPO" "$SECRET" || rc=$?
   case $rc in
     0) note ok "review secret" ;;
     1) note "missing " "review secret (devstd setup)" ;;
     *) note "unknown " "review secret: this login can't list secrets" ;;
   esac
+  if grep -qx claude-ready.yml <<<"$files"; then
+    if has_secret "$REPO" CLAUDE_ROUTINE_URL && has_secret "$REPO" CLAUDE_ROUTINE_TOKEN; then note ok "$LABEL issues"
+    else echo "  off      $LABEL issues (optional; devstd setup)"; fi
+  fi
   return "$failed"
 }
 

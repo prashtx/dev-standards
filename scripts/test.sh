@@ -30,4 +30,5 @@ for type in service webapp android ios; do
 done
 (cd "$tmp/service" && go vet ./... && go test ./...)
 ./scripts/test-devstd.sh
+./scripts/test-claude-ready.sh
 echo "All checks passed"
