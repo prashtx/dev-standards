@@ -1,0 +1,531 @@
+#!/usr/bin/env bash
+# Set up and upgrade project repos. Run `devstd help` for usage.
+# Needs bash, git, gh and jq. Works on Linux and in Termux.
+set -euo pipefail
+
+usage() {
+  cat <<'U'
+Usage:
+  devstd new REPO --type TYPE [--public]   Create a repo and set everything up
+  devstd setup REPO... [--rotate-token]    Merge settings, main protection, review secret
+  devstd upgrade REPO [--type TYPE]        Open a PR with the latest template files
+  devstd check REPO                        Show what is missing; change nothing
+  devstd scaffold --type TYPE --name NAME [--owner OWNER] [--dir DIR]
+                                           Add missing template files to a local folder
+  devstd install                           Put devstd on your PATH and keep it updated
+  devstd release                           Point the v1 tag at main (affects every repo)
+
+TYPE is service, webapp, android or ios. REPO is NAME (yours) or OWNER/NAME.
+--rotate-token replaces a review secret that is already set.
+U
+}
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+ROOT=$(dirname "$SELF")
+TEMPLATES=$ROOT/templates
+GIT_BASE=${DEVSTD_GIT_BASE:-https://github.com}
+SECRET=CLAUDE_CODE_OAUTH_TOKEN
+RULESET="Protect main"
+# Files that `upgrade` replaces. Everything else in a project belongs to the project,
+# apart from the marked section of AGENTS.md.
+MANAGED=".github/pull_request_template.md .github/workflows/claude-review.yml .github/workflows/pr-title.yml"
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+die() { echo "error: $*" >&2; exit 1; }
+warn() { echo "warning: $*" >&2; }
+need() {
+  local c
+  for c in "$@"; do command -v "$c" >/dev/null || die "$c is not installed"; done
+}
+
+# git, using gh's login for GitHub so no extra credential setup is needed.
+hub_git() {
+  git -c credential.https://github.com.helper= \
+    -c "credential.https://github.com.helper=!gh auth git-credential" "$@"
+}
+
+standards_repo() {
+  local url
+  if [[ -n ${DEVSTD_STANDARDS:-} ]]; then echo "$DEVSTD_STANDARDS"; return; fi
+  url=$(git -C "$ROOT" remote get-url origin 2>/dev/null) || die "can't tell which GitHub repo $ROOT came from"
+  url=${url%.git}
+  [[ $url =~ ([A-Za-z0-9-]+/[A-Za-z0-9._-]+)$ ]] || die "unexpected origin URL for $ROOT"
+  echo "${BASH_REMATCH[1]}"
+}
+
+LOGIN=
+login() {
+  [[ -n $LOGIN ]] || LOGIN=$(gh api user --jq .login) || die "not logged in to GitHub; run: gh auth login -s workflow"
+}
+
+full_name() { # sets REPO to OWNER/NAME
+  if [[ $1 == */* ]]; then REPO=$1; else login; REPO=$LOGIN/$1; fi
+  [[ $REPO =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || die "bad repo name: $1"
+}
+
+valid_type() { case $1 in service | webapp | android | ios) ;; *) die "unknown type '$1' (service, webapp, android or ios)" ;; esac; }
+
+check_workflow_scope() {
+  local scopes
+  scopes=$(gh api -i user 2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes: //p') || true
+  # Tokens without classic scopes send no header; let GitHub decide for those.
+  if [[ -n $scopes && ", $scopes," != *", workflow,"* ]]; then
+    die "your GitHub login can't change workflow files; run: gh auth refresh -s workflow"
+  fi
+}
+
+# ---- keeping devstd itself current
+
+self_update() {
+  [[ -z ${DEVSTD_UPDATED:-} && $(git -C "$ROOT" config --get devstd.managed 2>/dev/null) == true ]] || return 0
+  export DEVSTD_UPDATED=1
+  if ! git -C "$ROOT" fetch -q --force origin refs/tags/v1:refs/tags/v1 2>/dev/null; then
+    warn "couldn't check for updates; using the installed copy"; return 0
+  fi
+  [[ $(git -C "$ROOT" rev-parse HEAD) != $(git -C "$ROOT" rev-parse 'v1^{commit}') ]] || return 0
+  if ! git -C "$ROOT" cat-file -e v1:devstd 2>/dev/null; then
+    warn "v1 has no devstd yet; run: devstd release"; return 0
+  fi
+  if [[ -n $(git -C "$ROOT" status --porcelain) ]]; then
+    warn "$ROOT has local changes, so it was not updated"; return 0
+  fi
+  git -C "$ROOT" checkout -q --detach v1
+  exec "$SELF" "$@"
+}
+
+cmd_install() {
+  need git gh jq
+  local bin
+  git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 || die "$ROOT is not a git clone"
+  if [[ -n ${TERMUX_VERSION:-} && -n ${PREFIX:-} ]]; then bin=$PREFIX/bin; else bin=$HOME/.local/bin; fi
+  if [[ -e $bin/devstd && ! -L $bin/devstd ]]; then die "$bin/devstd exists and isn't a link"; fi
+  mkdir -p "$bin"
+  ln -sfn "$SELF" "$bin/devstd"
+  git -C "$ROOT" config devstd.managed true
+  echo "Installed $bin/devstd"
+  case ":$PATH:" in *":$bin:"*) ;; *) echo "Add it to your PATH: export PATH=\"$bin:\$PATH\"" ;; esac
+}
+
+cmd_release() {
+  need git gh
+  local from to
+  hub_git -C "$ROOT" fetch -q origin refs/heads/main || die "couldn't fetch main"
+  to=$(git -C "$ROOT" rev-parse FETCH_HEAD)
+  from=$(git -C "$ROOT" ls-remote origin refs/tags/v1 | cut -f1)
+  if [[ $from == "$to" ]]; then echo "v1 is already at main (${to:0:7})"; return; fi
+  hub_git -C "$ROOT" push -q --force origin "$to:refs/tags/v1" || die "couldn't push the tag"
+  echo "v1 moved from ${from:0:7} to ${to:0:7}"
+}
+
+# ---- template files
+
+replace_all() { # TEXT KEY VALUE; sets OUT
+  local rest=$1
+  OUT=
+  while [[ $rest == *"$2"* ]]; do
+    OUT+=${rest%%"$2"*}$3
+    rest=${rest#*"$2"}
+  done
+  OUT+=$rest
+}
+
+render() { # FILE; sets OUT. Uses NAME, OWNER, TYPE, STANDARDS.
+  replace_all "$(<"$1")" __COMMANDS__ "$(<"$TEMPLATES/$TYPE/COMMANDS.md")"
+  replace_all "$OUT" __STANDARDS__ "$STANDARDS"
+  replace_all "$OUT" __OWNER__ "$OWNER"
+  replace_all "$OUT" __NAME__ "$NAME"
+}
+
+write_out() { mkdir -p "$(dirname "$1")"; printf '%s\n' "$OUT" > "$1"; }
+
+add_missing() { # SRC DIR
+  local src=$1 dir=$2 file rel starter=yes
+  # Starter code only goes into a folder that has no Go module yet.
+  [[ -e $dir/go.mod ]] && starter=no
+  while IFS= read -r -d '' file; do
+    rel=${file#"$src"/}
+    case $rel in
+      COMMANDS.md) continue ;;
+      cmd/*) [[ $starter == yes ]] || continue ;;
+    esac
+    rel=${rel%.tmpl}
+    [[ $rel == gitignore ]] && rel=.gitignore
+    if [[ -e $dir/$rel || -L $dir/$rel ]]; then echo "kept     $rel"; continue; fi
+    render "$file"
+    write_out "$dir/$rel"
+    echo "created  $rel"
+  done < <(find "$src" -type f -print0 | sort -z)
+}
+
+BLOCK_START='<!-- dev-standards:start'
+BLOCK_END='<!-- dev-standards:end -->'
+
+update_agents_block() { # DIR
+  local f=$1/AGENTS.md block=$TMP/block new=$TMP/agents starts ends
+  sed -n "/^$BLOCK_START/,/^$BLOCK_END/p" "$TEMPLATES/common/AGENTS.md" > "$block"
+  starts=$(grep -c "^$BLOCK_START" "$f" || true)
+  ends=$(grep -c "^$BLOCK_END" "$f" || true)
+  if [[ $starts == 1 && $ends == 1 ]]; then
+    awk -v s="$BLOCK_START" -v e="$BLOCK_END" -v b="$block" '
+      index($0, s) == 1 { while ((getline line < b) > 0) print line; skip = 1; seen = 1 }
+      !skip { print }
+      index($0, e) == 1 { skip = 0; if (seen) done = 1 }
+      END { exit !done || skip }' "$f" > "$new" || { warn "AGENTS.md markers are out of order; left alone"; return 0; }
+  elif [[ $starts != 0 || $ends != 0 ]]; then
+    warn "AGENTS.md has unmatched dev-standards markers; left alone"; return 0
+  elif grep -qx '## Working in this repo' "$f" && grep -qx "## Pull requests" "$f" &&
+    grep -qx -- "- Don't merge unless the user asks\." "$f"; then
+    # Made from the template before it had markers: swap the old section for the block.
+    awk -v b="$block" '
+      $0 == "## Working in this repo" && !seen { while ((getline line < b) > 0) print line; skip = 1; seen = 1 }
+      !skip { print }
+      skip && $0 == "- Don\047t merge unless the user asks." { skip = 0 }
+      END { exit skip }' "$f" > "$new" || { warn "AGENTS.md has an unexpected layout; left alone"; return 0; }
+  else
+    { cat "$f"; echo; cat "$block"; } > "$new"
+  fi
+  if ! cmp -s "$new" "$f"; then cat "$new" > "$f"; echo "updated  AGENTS.md"; fi
+}
+
+upgrade_files() { # DIR
+  local dir=$1 rel
+  add_missing "$TEMPLATES/common" "$dir" | grep -v '^kept' || true
+  for rel in $MANAGED; do
+    render "$TEMPLATES/common/$rel"
+    if [[ $OUT != "$(<"$dir/$rel")" ]]; then write_out "$dir/$rel"; echo "updated  $rel"; fi
+  done
+  update_agents_block "$dir"
+}
+
+local_types() { # DIR
+  local t
+  for t in service webapp android ios; do [[ ! -e $1/.github/workflows/ci-$t.yml ]] || echo "$t"; done
+}
+
+cmd_scaffold() {
+  need git
+  local dir=.
+  TYPE='' NAME='' OWNER=''
+  while (($#)); do
+    (($# >= 2)) || die "$1 needs a value"
+    case $1 in
+      --type) TYPE=$2 ;;
+      --name) NAME=$2 ;;
+      --owner) OWNER=$2 ;;
+      --dir) dir=$2 ;;
+      *) die "unknown option $1" ;;
+    esac
+    shift 2
+  done
+  valid_type "$TYPE"
+  [[ -n $OWNER ]] || { need gh; login; OWNER=$LOGIN; }
+  [[ $OWNER/$NAME =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || die "bad or missing --name or --owner"
+  STANDARDS=$(standards_repo)
+  mkdir -p "$dir"
+  add_missing "$TEMPLATES/common" "$dir"
+  add_missing "$TEMPLATES/$TYPE" "$dir"
+}
+
+# ---- repos on GitHub
+
+commit_all() { # DIR MESSAGE
+  local dir=$1 user=() id
+  if ! git -C "$dir" config user.email >/dev/null || ! git -C "$dir" config user.name >/dev/null; then
+    login
+    id=$(gh api user --jq .id)
+    user=(-c "user.name=$LOGIN" -c "user.email=$id+$LOGIN@users.noreply.github.com")
+  fi
+  git -C "$dir" add -A
+  git -C "$dir" ${user[@]+"${user[@]}"} commit -q -m "$2"
+}
+
+cmd_new() {
+  need git gh jq
+  local arg='' vis=--private dir=$TMP/new msg="chore: set up project"
+  TYPE=''
+  while (($#)); do
+    case $1 in
+      --type) (($# >= 2)) || die "--type needs a value"; TYPE=$2; shift ;;
+      --public) vis=--public ;;
+      --private) vis=--private ;;
+      -*) die "unknown option $1" ;;
+      *) [[ -z $arg ]] || die "new takes one repo"; arg=$1 ;;
+    esac
+    shift
+  done
+  [[ -n $arg ]] || die "which repo? For example: devstd new hello-service --type service"
+  valid_type "$TYPE"
+  full_name "$arg"
+  OWNER=${REPO%/*} NAME=${REPO#*/} STANDARDS=$(standards_repo)
+  check_workflow_scope
+
+  if gh api "repos/$REPO" >/dev/null 2>&1; then
+    [[ $(gh api "repos/$REPO/branches" --jq length) == 0 ]] ||
+      die "$REPO already has code; use: devstd upgrade $REPO --type $TYPE"
+    echo "$REPO exists and is empty; using it as it is"
+  else
+    gh repo create "$REPO" "$vis" >/dev/null || die "couldn't create $REPO"
+    echo "Created $REPO (${vis#--})"
+  fi
+
+  add_missing "$TEMPLATES/common" "$dir"
+  add_missing "$TEMPLATES/$TYPE" "$dir"
+  git init -q -b main "$dir"
+  # Only the Go template includes an app, so CI on main can't pass yet for the others.
+  [[ $TYPE == service ]] || msg+=$'\n\nCI starts with the PR that adds the app.\n\n[skip ci]'
+  commit_all "$dir" "$msg"
+  hub_git -C "$dir" push -q "$GIT_BASE/$REPO.git" main || die "couldn't push; run the same command again to retry"
+  echo "Pushed main"
+  # GitHub can take a moment to list files it has just received.
+  for _ in 1 2 3 4 5; do
+    if grep -q '^ci-' <<<"$(workflow_files "$REPO")"; then break; fi
+    sleep 2
+  done
+  local rc=0
+  cmd_setup "$REPO" || rc=$?
+  echo
+  if ((rc)); then echo "To retry the parts that failed: devstd setup $REPO"; fi
+  echo "Next: start a Claude Code session on $REPO and describe the app."
+  return "$rc"
+}
+
+workflow_files() { # REPO; workflow file names on the default branch
+  gh api "repos/$1/contents/.github/workflows" --jq '.[].name' 2>/dev/null || true
+}
+
+wanted_checks() { # WORKFLOW_FILES; names of the checks those workflows report
+  local t
+  for t in service webapp android ios; do
+    if grep -qx "ci-$t.yml" <<<"$1"; then echo "$t / build"; fi
+  done
+  if grep -qx pr-title.yml <<<"$1"; then echo "pr-title / check"; fi
+}
+
+merge_settings_ok() {
+  [[ $(gh api "repos/$1" --jq '[.allow_squash_merge, (.allow_merge_commit | not), (.allow_rebase_merge | not),
+    .delete_branch_on_merge, .squash_merge_commit_title == "PR_TITLE"] | all') == true ]]
+}
+
+ruleset_id() {
+  gh api "repos/$1/rulesets" 2>"$TMP/err" | jq -r --arg n "$RULESET" '[.[] | select(.name == $n) | .id][0] // empty' 2>/dev/null
+}
+
+ruleset_checks() { # REPO ID
+  gh api "repos/$1/rulesets/$2" --jq '.rules[] | select(.type == "required_status_checks")
+    | .parameters.required_status_checks[].context'
+}
+
+missing_lines() { grep -vxF -f <(printf '%s\n' "$2") <<<"$1" | sed '/^$/d' || true; }
+
+protect_main() { # REPO WANTED
+  local repo=$1 wanted=$2 id have='' body method=POST path=repos/$1/rulesets
+  if ! id=$(ruleset_id "$repo"); then
+    cat "$TMP/err" >&2
+    return 1
+  fi
+  if [[ -n $id ]]; then
+    have=$(ruleset_checks "$repo" "$id") || return 1
+    if [[ -z $(missing_lines "$wanted" "$have") ]]; then echo "  ok    main is protected"; return 0; fi
+    method=PUT path=$path/$id
+  fi
+  body=$(printf '%s\n%s\n' "$have" "$wanted" | jq -Rn --arg n "$RULESET" '
+    [inputs | select(. != "")] | unique | map({context: .}) as $checks |
+    { name: $n, target: "branch", enforcement: "active",
+      conditions: {ref_name: {include: ["~DEFAULT_BRANCH"], exclude: []}},
+      rules: [
+        {type: "deletion"}, {type: "non_fast_forward"},
+        {type: "pull_request", parameters: {
+          required_approving_review_count: 0, dismiss_stale_reviews_on_push: false,
+          require_code_owner_review: false, require_last_push_approval: false,
+          required_review_thread_resolution: false}},
+        {type: "required_status_checks", parameters: {
+          strict_required_status_checks_policy: false, required_status_checks: $checks}}
+      ]}')
+  if ! gh api -X "$method" "$path" --input - --silent <<<"$body" 2>"$TMP/err"; then
+    cat "$TMP/err" >&2
+    return 1
+  fi
+  echo "  done  main protected: PRs and passing checks required"
+}
+
+has_secret() { # REPO; 0 set, 1 not set, 2 can't tell
+  local names
+  names=$(gh api "repos/$1/actions/secrets?per_page=100" --jq '.secrets[].name' 2>/dev/null) || return 2
+  grep -qx "$SECRET" <<<"$names"
+}
+
+TOKEN=
+ask_token() {
+  [[ -z $TOKEN ]] || return 0
+  if ! { : </dev/tty; } 2>/dev/null; then warn "no terminal to ask for the review token"; return 1; fi
+  printf '  Paste your Claude setup token (hidden), then Enter: ' >/dev/tty
+  IFS= read -rs TOKEN </dev/tty || true
+  echo >/dev/tty
+  TOKEN=${TOKEN//[[:space:]]/}
+  [[ -n $TOKEN ]] || { warn "no token entered"; return 1; }
+  [[ $TOKEN == sk-ant-oat* ]] || warn "that doesn't look like a setup token (sk-ant-oat...); saving it anyway"
+}
+
+set_secret() { # REPO ROTATE
+  local rc=0
+  has_secret "$1" || rc=$?
+  if [[ $rc == 0 && $2 == no ]]; then echo "  ok    review secret is set"; return 0; fi
+  ask_token || return 1
+  printf '%s' "$TOKEN" | gh secret set "$SECRET" --repo "$1" >/dev/null || return 1
+  echo "  done  review secret saved"
+}
+
+setup_one() { # REPO ROTATE
+  local repo=$1 files wanted failed=0
+  echo "$repo"
+  gh api "repos/$repo" --silent 2>/dev/null || { warn "can't open $repo"; return 1; }
+  files=$(workflow_files "$repo")
+  wanted=$(wanted_checks "$files")
+  if ! grep -q '^ci-' <<<"$files"; then
+    warn "$repo has no dev-standards CI yet. Run: devstd upgrade $repo --type TYPE, merge the PR, then run setup again"
+    return 1
+  fi
+
+  if merge_settings_ok "$repo"; then
+    echo "  ok    merge settings"
+  elif gh api -X PATCH "repos/$repo" --silent \
+    -F allow_squash_merge=true -F allow_merge_commit=false -F allow_rebase_merge=false \
+    -F delete_branch_on_merge=true \
+    -f squash_merge_commit_title=PR_TITLE -f squash_merge_commit_message=PR_BODY; then
+    echo "  done  merge settings: squash only, PR title as commit title"
+  else
+    warn "couldn't change merge settings"; failed=1
+  fi
+  protect_main "$repo" "$wanted" || {
+    warn "main is NOT protected. Private repos need a paid GitHub plan for this"; failed=1; }
+  if grep -qx claude-review.yml <<<"$files"; then
+    set_secret "$repo" "$2" || { warn "review secret not saved, so Claude reviews will fail"; failed=1; }
+  fi
+  return "$failed"
+}
+
+cmd_setup() {
+  need git gh jq
+  local rotate=no repos=() r failed=0
+  while (($#)); do
+    case $1 in
+      --rotate-token) rotate=yes ;;
+      -*) die "unknown option $1" ;;
+      *) repos+=("$1") ;;
+    esac
+    shift
+  done
+  ((${#repos[@]})) || die "which repo? For example: devstd setup hello-service"
+  for r in "${repos[@]}"; do
+    full_name "$r"
+    setup_one "$REPO" "$rotate" || failed=1
+  done
+  if ((failed)); then echo "Finished, with the warnings above."; else echo "All set."; fi
+  return "$failed"
+}
+
+clone_and_upgrade() { # REPO TYPE; clones to $TMP/repo and applies the templates there
+  local dir=$TMP/repo
+  hub_git clone -q --depth 1 "$GIT_BASE/$1.git" "$dir" || die "couldn't clone $1"
+  git -C "$dir" rev-parse -q --verify HEAD >/dev/null || die "$1 is empty; use: devstd new $1 --type TYPE"
+  OWNER=${1%/*} NAME=${1#*/} STANDARDS=$(standards_repo)
+  TYPE=${2:-$(local_types "$dir" | head -n 1)}
+  [[ -n $TYPE ]] || die "$1 isn't using dev-standards yet; add --type service, webapp, android or ios"
+  upgrade_files "$dir"
+  if [[ -n $2 ]]; then add_missing "$TEMPLATES/$2" "$dir" | grep -v '^kept' || true; fi
+}
+
+cmd_upgrade() {
+  need git gh jq
+  local arg='' type='' dir=$TMP/repo base branch tree url
+  while (($#)); do
+    case $1 in
+      --type) (($# >= 2)) || die "--type needs a value"; type=$2; valid_type "$type"; shift ;;
+      -*) die "unknown option $1" ;;
+      *) [[ -z $arg ]] || die "upgrade takes one repo"; arg=$1 ;;
+    esac
+    shift
+  done
+  [[ -n $arg ]] || die "which repo? For example: devstd upgrade hello-service"
+  full_name "$arg"
+  check_workflow_scope
+  clone_and_upgrade "$REPO" "$type"
+  if [[ -z $(git -C "$dir" status --porcelain) ]]; then echo "$REPO is up to date"; return; fi
+
+  base=$(git -C "$dir" branch --show-current)
+  git -C "$dir" add -A
+  tree=$(git -C "$dir" write-tree)
+  # Named after the content, so running again finds the same branch and PR.
+  branch=chore/dev-standards-${tree:0:8}
+  if [[ -z $(hub_git -C "$dir" ls-remote origin "refs/heads/$branch") ]]; then
+    git -C "$dir" switch -q -c "$branch"
+    commit_all "$dir" "chore: update dev-standards files"
+    hub_git -C "$dir" push -q origin "$branch" || die "couldn't push $branch"
+  fi
+  url=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%/*}:$branch" --jq '.[0].html_url // empty')
+  if [[ -n $url ]]; then echo "Already open: $url"; return; fi
+  url=$(gh api "repos/$REPO/pulls" -f title="chore: update dev-standards files" -f head="$branch" -f base="$base" \
+    -f body="## What and why
+
+Updates the shared files from \`$STANDARDS\`. Made by \`devstd upgrade\`.
+
+## How it was tested
+
+Not tested locally. CI on this PR is the check.
+
+## Notes for the reviewer
+
+This replaces the PR template, the review and PR title workflows, and the marked section of \`AGENTS.md\`. Check the diff for local edits you want to keep." --jq .html_url) || die "pushed $branch but couldn't open a PR"
+  echo "Opened $url"
+  echo "After merging it, run: devstd setup $REPO"
+}
+
+cmd_check() {
+  need git gh jq
+  local files wanted id rc=0 failed=0 out line
+  [[ $# == 1 && $1 != -* ]] || die "usage: devstd check REPO"
+  full_name "$1"
+  echo "$REPO"
+  gh api "repos/$REPO" --silent 2>/dev/null || die "can't open $REPO"
+  note() { if [[ $1 == ok ]]; then echo "  ok       $2"; else echo "  $1  $2"; failed=1; fi; }
+
+  out=$(clone_and_upgrade "$REPO" "") || exit 1
+  if [[ -z $out ]]; then note ok "template files"; else note outdated "template files (devstd upgrade):"; while IFS= read -r line; do echo "             $line"; done <<<"$out"; fi
+
+  files=$(workflow_files "$REPO")
+  wanted=$(wanted_checks "$files")
+  if merge_settings_ok "$REPO"; then note ok "merge settings"; else note "missing " "merge settings (devstd setup)"; fi
+  if ! id=$(ruleset_id "$REPO"); then note "unknown " "main protection: $(head -n 1 "$TMP/err")"
+  elif [[ -z $id ]]; then note "missing " "main protection (devstd setup)"
+  elif [[ -n $(missing_lines "$wanted" "$(ruleset_checks "$REPO" "$id")") ]]; then note outdated "required checks (devstd setup)"
+  else note ok "main protection"; fi
+  has_secret "$REPO" || rc=$?
+  case $rc in
+    0) note ok "review secret" ;;
+    1) note "missing " "review secret (devstd setup)" ;;
+    *) note "unknown " "review secret: this login can't list secrets" ;;
+  esac
+  return "$failed"
+}
+
+main() {
+  local cmd=${1:-help}
+  case $cmd in new | setup | upgrade | check | scaffold) need git; self_update "$@" ;; esac
+  (($# == 0)) || shift
+  case $cmd in
+    new) cmd_new "$@" ;;
+    setup) cmd_setup "$@" ;;
+    upgrade) cmd_upgrade "$@" ;;
+    check) cmd_check "$@" ;;
+    scaffold) cmd_scaffold "$@" ;;
+    install) cmd_install ;;
+    release) cmd_release ;;
+    help | -h | --help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+# On one line, so an update that replaces this file mid-run can't confuse bash.
+main "$@"; exit

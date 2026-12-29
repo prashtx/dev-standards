@@ -1,5 +1,5 @@
 name: Claude review
-# Add `synchronize` to types to review every push (uses more of your Claude plan).
+# Managed by dev-standards: `devstd upgrade` replaces this file.
 on:
   pull_request:
     types: [opened, reopened, ready_for_review]

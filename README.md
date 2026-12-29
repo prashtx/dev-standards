@@ -2,39 +2,61 @@
 
 Defaults for new projects: shared CI, independent Claude PR review, and PR and commit conventions.
 
+- `devstd`: the command that sets up, checks and upgrades repos
+- `templates/`: the files it puts in each repo
 - `.github/workflows/`: reusable workflows that project repos call at `@v1`
-- `plugins/dev-standards/skills/new-project/`: the skill that sets up a repo, and its templates
+- `plugins/dev-standards/`: the Claude Code skill, which runs `devstd` from `v1`
 
-## One-time setup
+## Install
 
-1. Push this repo to GitHub as `dev-standards` and tag it:
-   ```sh
-   git tag v1 && git push origin main v1
-   ```
-2. **Only if this repo is private**, let your other repos use its workflows. Public repos still can't call them.
-   ```sh
-   gh api -X PUT repos/OWNER/dev-standards/actions/permissions/access -f access_level=user
-   ```
-3. Install the skill on each computer:
-   ```sh
-   claude plugin marketplace add OWNER/dev-standards
-   claude plugin install dev-standards@dev-standards
-   ```
-4. Create a review token with `claude setup-token` and keep it in a password manager. Each project repo needs it as a secret, because personal GitHub accounts have no account-wide Actions secrets.
+Works in Termux (`pkg install git gh jq` first) and on Linux:
 
-### Phone and web sessions
+```sh
+gh auth login -s workflow
+git clone https://github.com/prashtx/dev-standards ~/.dev-standards
+~/.dev-standards/devstd install
+```
 
-These run in the cloud and don't see plugins installed on your computer. From a Claude Code session with this repo, ask Claude to save `plugins/dev-standards` to your claude.ai account. That copy doesn't follow this repo, so ask again after changing the skill or its templates. Workflow changes don't need it.
+It updates itself to the `v1` tag each time it runs. Don't edit that clone; use a separate one for changes.
+
+You also need a review token. Run `claude setup-token` once on a computer and keep the result in a password manager.
 
 ## Use
 
-```
-/dev-standards:new-project a Go service called billing-api
+```sh
+devstd new hello-service --type service   # create a repo and set everything up
+devstd setup hello-service                # merge settings, main protection, review secret
+devstd check hello-service                # show what's missing
+devstd upgrade hello-service              # open a PR with the latest template files
 ```
 
-You can also ask in plain words: "use the new-project skill to start a Go service called billing-api".
+Types are `service`, `webapp`, `android` and `ios`. Every command is safe to run again.
 
-It also works on existing repos: it adds missing files and never overwrites.
+- **New project:** run `devstd new`, then start a Claude Code session on the repo and describe the app.
+- **Existing repo:** run `devstd upgrade REPO --type TYPE`, merge the PR, then run `devstd setup REPO`.
+- **New review token:** run `devstd setup --rotate-token REPO...` with every repo that uses it.
+
+`main` can't be protected in private repos on GitHub's free plan. `setup` says so, and does the rest.
+
+### What `upgrade` changes
+
+- **Replaces** the PR template and the review and PR title workflows.
+- **Replaces the marked section** of `AGENTS.md`. Text outside the markers is yours.
+- **Adds** any missing standard file.
+- **Leaves alone** your code, `REVIEW.md`, `CLAUDE.md` and the `ci-*.yml` files.
+
+## The skill
+
+On a computer:
+
+```sh
+claude plugin marketplace add prashtx/dev-standards
+claude plugin install dev-standards@dev-standards
+```
+
+Then ask in plain words: "use the new-project skill to start a Go service called billing-api".
+
+Phone and web sessions don't see plugins installed on your computer. From a Claude Code session with this repo, ask Claude to package `plugins/dev-standards` so you can save it to your claude.ai account. That's needed again only when `SKILL.md` changes, because the skill downloads everything else from `v1`.
 
 ## How review works
 
@@ -46,10 +68,10 @@ It also works on existing repos: it adds missing files and never overwrites.
 
 ## Changing things
 
-Run `scripts/test.sh` first. Workflow changes reach every repo when you move the tag:
+Run `scripts/test.sh`, open a PR, and merge it. Then make it live for every repo and every `devstd`:
 
 ```sh
-git tag -f v1 && git push -f origin v1
+devstd release
 ```
 
-For a breaking change, tag `v2` and update repos one at a time. Template changes affect only new repos.
+That moves the `v1` tag to `main`. Workflow changes apply at once; template changes reach a repo when you run `devstd upgrade` on it. For a breaking workflow change, tag `v2` and move repos one at a time.

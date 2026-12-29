@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Stand-in for gh in test-devstd.sh. Keeps state under $FAKE; repos are bare git repos.
+# DENY_RULES=1 acts like a private repo on a free plan. SCOPES sets the login's scopes.
+set -euo pipefail
+echo "gh $*" >> "$FAKE/log"
+jqf='' method=GET input='' path='' hdr='' fields=()
+if [[ $1 == repo && $2 == create ]]; then
+  mkdir -p "$FAKE/git/$3.git"; git init -q --bare -b main "$FAKE/git/$3.git"; exit
+fi
+if [[ $1 == secret ]]; then cat > "$FAKE/git/$5.git/secret"; echo "$3" > "$FAKE/git/$5.git/secret-name"; exit; fi
+[[ $1 == api ]] || { echo "fake gh: unexpected: $*" >&2; exit 64; }
+shift
+while (($#)); do
+  case $1 in
+    --jq) jqf=$2; shift ;;
+    -X) method=$2; shift ;;
+    -f | -F) fields+=("$2"); [[ $method != GET ]] || method=POST; shift ;;
+    --input) input=$(cat); shift ;;
+    --silent) jqf=empty ;;
+    -i) hdr=1 ;;
+    *) path=$1 ;;
+  esac
+  shift
+done
+out() { if [[ -n $jqf ]]; then jq -r "$jqf"; else cat; fi; }
+[[ -z $hdr ]] || { printf 'HTTP/2.0 200 OK\r\nX-Oauth-Scopes: %s\r\n\r\n' "${SCOPES-repo, workflow}"; exit; }
+if [[ $path == user ]]; then echo '{"login":"octo","id":7}' | out; exit; fi
+IFS=/ read -r _ owner name rest <<<"$path"
+d=$FAKE/git/$owner/$name.git
+[[ -d $d ]] || { echo '{"message":"Not Found"}'; echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+case $method:$rest in
+  GET:) if [[ -e $d/settings ]]; then cat "$d/settings"; else echo '{}'; fi | out ;;
+  PATCH:) echo '{"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false,"delete_branch_on_merge":true,"squash_merge_commit_title":"PR_TITLE"}' > "$d/settings" ;;
+  GET:branches) git -C "$d" for-each-ref --format='"%(refname)"' refs/heads | jq -s . | out ;;
+  GET:contents/.github/workflows) git -C "$d" ls-tree --name-only main .github/workflows/ | jq -R '{name: sub(".*/"; "")}' | jq -s . | out ;;
+  *:rulesets*)
+    [[ -z ${DENY_RULES:-} ]] || { echo '{"message":"Upgrade"}'; echo "gh: Upgrade to GitHub Pro (HTTP 403)" >&2; exit 1; }
+    case $method:$rest in
+      GET:rulesets) if [[ -e $d/ruleset ]]; then jq '[{id: 9, name}]' "$d/ruleset"; else echo '[]'; fi | out ;;
+      GET:rulesets/9) out < "$d/ruleset" ;;
+      POST:rulesets | PUT:rulesets/9) echo "$input" > "$d/ruleset" ;;
+      *) exit 64 ;;
+    esac ;;
+  GET:actions/secrets*) if [[ -e $d/secret-name ]]; then jq -R '{secrets: [{name: .}]}' "$d/secret-name"; else echo '{"secrets":[]}'; fi | out ;;
+  GET:pulls*) if [[ -e $d/pr ]]; then jq -n '[{html_url: "https://example.test/pr/1"}]'; else echo '[]'; fi | out ;;
+  POST:pulls) printf '%s\n' "${fields[@]}" > "$d/pr"; echo '{"html_url":"https://example.test/pr/1"}' | out ;;
+  *) echo "fake gh: unexpected: $method $path" >&2; exit 64 ;;
+esac
