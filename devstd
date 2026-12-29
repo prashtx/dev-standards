@@ -18,6 +18,8 @@ Usage:
   devstd release                           Point the v1 tag at main (affects every repo)
 
 TYPE is service, webapp, android or ios. REPO is NAME (yours) or OWNER/NAME.
+For a repo with its own way of working, use: devstd upgrade REPO --type legacy
+The only files it gets are the Claude review and claude-ready workflows.
 U
 }
 
@@ -32,6 +34,8 @@ ROUTINES=https://claude.ai/code/routines
 # Files that `upgrade` replaces. Everything else in a project belongs to the project,
 # apart from the marked section of AGENTS.md.
 MANAGED=".github/pull_request_template.md .github/workflows/claude-ready.yml .github/workflows/claude-review.yml .github/workflows/pr-title.yml"
+# The only files a legacy repo gets.
+LEGACY=".github/workflows/claude-ready.yml .github/workflows/claude-review.yml"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -139,7 +143,9 @@ replace_all() { # TEXT KEY VALUE; sets OUT
 }
 
 render() { # FILE; sets OUT. Uses NAME, OWNER, TYPE, STANDARDS.
-  replace_all "$(<"$1")" __COMMANDS__ "$(<"$TEMPLATES/$TYPE/COMMANDS.md")"
+  local commands=
+  [[ $TYPE == legacy ]] || commands=$(<"$TEMPLATES/$TYPE/COMMANDS.md")
+  replace_all "$(<"$1")" __COMMANDS__ "$commands"
   replace_all "$OUT" __STANDARDS__ "$STANDARDS"
   replace_all "$OUT" __OWNER__ "$OWNER"
   replace_all "$OUT" __NAME__ "$NAME"
@@ -196,19 +202,32 @@ update_agents_block() { # DIR
   if ! cmp -s "$new" "$f"; then cat "$new" > "$f"; echo "updated  AGENTS.md"; fi
 }
 
-upgrade_files() { # DIR
-  local dir=$1 rel
-  add_missing "$TEMPLATES/common" "$dir" | grep -v '^kept' || true
-  for rel in $MANAGED; do
+replace_files() { # DIR FILE...
+  local dir=$1 rel; shift
+  for rel in "$@"; do
     render "$TEMPLATES/common/$rel"
-    if [[ $OUT != "$(<"$dir/$rel")" ]]; then write_out "$dir/$rel"; echo "updated  $rel"; fi
+    if [[ ! -e $dir/$rel ]]; then write_out "$dir/$rel"; echo "created  $rel"
+    elif [[ $OUT != "$(<"$dir/$rel")" ]]; then write_out "$dir/$rel"; echo "updated  $rel"; fi
   done
+}
+
+upgrade_files() { # DIR
+  local dir=$1
+  # shellcheck disable=SC2086  # the lists are split on purpose
+  if [[ $TYPE == legacy ]]; then replace_files "$dir" $LEGACY; return; fi
+  add_missing "$TEMPLATES/common" "$dir" | grep -v '^kept' || true
+  # shellcheck disable=SC2086
+  replace_files "$dir" $MANAGED
   update_agents_block "$dir"
 }
 
 local_types() { # DIR
   local t
   for t in service webapp android ios; do [[ ! -e $1/.github/workflows/ci-$t.yml ]] || echo "$t"; done
+}
+
+calls_standards() { # DIR; true if it already uses the shared Claude workflows
+  grep -qsF "uses: $STANDARDS/.github/workflows/claude-" "$1"/.github/workflows/claude-{ready,review}.yml
 }
 
 cmd_scaffold() {
@@ -287,7 +306,7 @@ cmd_new() {
   echo "Pushed main"
   # GitHub can take a moment to list files it has just received.
   for _ in 1 2 3 4 5; do
-    if grep -q '^ci-' <<<"$(workflow_files "$REPO")"; then break; fi
+    if has_our_ci "$(workflow_files "$REPO")"; then break; fi
     sleep 2
   done
   local rc=0
@@ -296,6 +315,13 @@ cmd_new() {
   if ((rc)); then echo "To retry the parts that failed: devstd setup $REPO"; fi
   echo "Next: start a Claude Code session on $REPO and describe the app."
   return "$rc"
+}
+
+# Exact names, because a repo can have its own workflows called ci-something.
+has_our_ci() { grep -qxE 'ci-(service|webapp|android|ios)\.yml' <<<"$1"; } # WORKFLOW_FILES
+
+is_legacy() { # WORKFLOW_FILES
+  ! has_our_ci "$1" && grep -qx claude-ready.yml <<<"$1" && grep -qx claude-review.yml <<<"$1"
 }
 
 workflow_files() { # REPO; workflow file names on the default branch
@@ -360,13 +386,16 @@ protect_main() { # REPO WANTED
             required_review_thread_resolution: false}},
           {type: "required_status_checks", parameters: {
             strict_required_status_checks_policy: false, required_status_checks: $checks}}
-        ]}' <<<"$wanted") || return 1
+        ]}
+      # Legacy repos have no checks of ours, and GitHub needs at least one in this rule.
+      | if $checks == [] then .rules |= map(select(.type != "required_status_checks")) else . end' <<<"$wanted") || return 1
   fi
   if ! gh api -X "$method" "$path" --input - --silent <<<"$body" 2>"$TMP/err"; then
     cat "$TMP/err" >&2
     return 1
   fi
-  echo "  done  main protected: PRs and passing checks required"
+  if [[ -n $wanted ]]; then echo "  done  main protected: PRs and passing checks required"
+  else echo "  done  main protected: PRs required"; fi
 }
 
 has_secret() { # REPO NAME; 0 set, 1 not set, 2 can't tell
@@ -433,20 +462,11 @@ set_routine() { # REPO ROTATE
   echo "  done  $LABEL issues are on. Make sure the routine includes $1: $ROUTINES"
 }
 
-setup_one() { # REPO ROTATE_TOKEN ROTATE_ROUTINE
-  local repo=$1 files wanted failed=0
-  echo "$repo"
-  gh api "repos/$repo" --silent 2>/dev/null || { warn "can't open $repo"; return 1; }
-  files=$(workflow_files "$repo")
-  wanted=$(wanted_checks "$files")
-  if ! grep -q '^ci-' <<<"$files"; then
-    warn "$repo has no dev-standards CI yet. Run: devstd upgrade $repo --type TYPE, merge the PR, then run setup again"
-    return 1
-  fi
-
-  if merge_settings_ok "$repo"; then
+configure_merging() { # REPO WANTED_CHECKS
+  local failed=0
+  if merge_settings_ok "$1"; then
     echo "  ok    merge settings"
-  elif gh api -X PATCH "repos/$repo" --silent \
+  elif gh api -X PATCH "repos/$1" --silent \
     -F allow_squash_merge=true -F allow_merge_commit=false -F allow_rebase_merge=false \
     -F delete_branch_on_merge=true \
     -f squash_merge_commit_title=PR_TITLE -f squash_merge_commit_message=PR_BODY; then
@@ -454,8 +474,25 @@ setup_one() { # REPO ROTATE_TOKEN ROTATE_ROUTINE
   else
     warn "couldn't change merge settings"; failed=1
   fi
-  protect_main "$repo" "$wanted" || {
+  protect_main "$1" "$2" || {
     warn "main is NOT protected. Private repos need a paid GitHub plan for this"; failed=1; }
+  return "$failed"
+}
+
+setup_one() { # REPO ROTATE_TOKEN ROTATE_ROUTINE
+  local repo=$1 files wanted failed=0
+  echo "$repo"
+  gh api "repos/$repo" --silent 2>/dev/null || { warn "can't open $repo"; return 1; }
+  files=$(workflow_files "$repo")
+  wanted=$(wanted_checks "$files")
+  if [[ $repo == "$(standards_repo)" ]]; then
+    warn "$repo is where the shared files come from; there is nothing to set up"
+    return 1
+  elif ! has_our_ci "$files" && ! is_legacy "$files"; then
+    warn "$repo has no dev-standards workflows yet. Run: devstd upgrade $repo --type TYPE, merge the PR, then run setup again"
+    return 1
+  fi
+  configure_merging "$repo" "$wanted" || failed=1
   if grep -qx claude-review.yml <<<"$files"; then
     set_review_secret "$repo" "$2" || { warn "review secret not saved, so Claude reviews will fail"; failed=1; }
   fi
@@ -491,18 +528,22 @@ clone_and_upgrade() { # REPO TYPE; clones to $TMP/repo and applies the templates
   hub_git clone -q --depth 1 "$GIT_BASE/$1.git" "$dir" || die "couldn't clone $1"
   git -C "$dir" rev-parse -q --verify HEAD >/dev/null || die "$1 is empty; use: devstd new $1 --type TYPE"
   OWNER=${1%/*} NAME=${1#*/} STANDARDS=$(standards_repo)
-  TYPE=${2:-$(local_types "$dir" | head -n 1)}
-  [[ -n $TYPE ]] || die "$1 isn't using dev-standards yet; add --type service, webapp, android or ios"
+  [[ $1 != "$STANDARDS" ]] || die "$1 is where the shared files come from; edit it directly"
+  TYPE=$(local_types "$dir")
+  if [[ $2 == legacy && -n $TYPE ]]; then die "$1 already has the full setup; run it without --type legacy"; fi
+  TYPE=${2:-${TYPE%%$'\n'*}}
+  if [[ -z $TYPE ]] && calls_standards "$dir"; then TYPE=legacy; fi
+  [[ -n $TYPE ]] || die "$1 isn't using dev-standards yet; add --type service, webapp, android, ios or legacy"
   upgrade_files "$dir"
-  if [[ -n $2 ]]; then add_missing "$TEMPLATES/$2" "$dir" | grep -v '^kept' || true; fi
+  if [[ -n $2 && $2 != legacy ]]; then add_missing "$TEMPLATES/$2" "$dir" | grep -v '^kept' || true; fi
 }
 
 cmd_upgrade() {
   need git gh jq
-  local arg='' type='' dir=$TMP/repo base branch tree url
+  local arg='' type='' dir=$TMP/repo base branch tree url changes
   while (($#)); do
     case $1 in
-      --type) (($# >= 2)) || die "--type needs a value"; type=$2; valid_type "$type"; shift ;;
+      --type) (($# >= 2)) || die "--type needs a value"; type=$2; [[ $type == legacy ]] || valid_type "$type"; shift ;;
       -*) die "unknown option $1" ;;
       *) [[ -z $arg ]] || die "upgrade takes one repo"; arg=$1 ;;
     esac
@@ -526,6 +567,11 @@ cmd_upgrade() {
   fi
   url=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%/*}:$branch" --jq '.[0].html_url // empty')
   if [[ -n $url ]]; then echo "Already open: $url"; return; fi
+  if [[ $TYPE == legacy ]]; then
+    changes="This adds or updates only the \`claude-ready\` and Claude review workflows."
+  else
+    changes="This replaces the PR template, the claude-ready, review and PR title workflows, and the marked section of \`AGENTS.md\`. Check the diff for local edits you want to keep."
+  fi
   url=$(gh api "repos/$REPO/pulls" -f title="chore: update dev-standards files" -f head="$branch" -f base="$base" \
     -f body="## What and why
 
@@ -537,7 +583,7 @@ Not tested locally. CI on this PR is the check.
 
 ## Notes for the reviewer
 
-This replaces the PR template, the claude-ready, review and PR title workflows, and the marked section of \`AGENTS.md\`. Check the diff for local edits you want to keep." --jq .html_url) || die "pushed $branch but couldn't open a PR"
+$changes The Claude review fails on this PR if the repo has no review secret yet." --jq .html_url) || die "pushed $branch but couldn't open a PR"
   echo "Opened $url"
   echo "After merging it, run: devstd setup $REPO"
 }
