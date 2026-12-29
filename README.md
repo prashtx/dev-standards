@@ -63,7 +63,7 @@ Then for each repo:
 
 How it behaves:
 
-- **Only you can start it.** The label does nothing when anyone else adds it. In public repos, read an issue before labelling it.
+- **Only you can start it.** The label does nothing when anyone else adds it. This works for repos under a personal account, not an organization. In public repos, read an issue before labelling it.
 - **If Claude has questions,** it asks on the issue. Reply and add the label again.
 - **To have it revise its PR,** comment on the issue or PR and add the label to the issue again.
 - **Finished work opens ready,** which starts CI and the review. Unfinished work opens as a draft. Claude never merges.

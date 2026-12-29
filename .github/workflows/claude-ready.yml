@@ -15,10 +15,14 @@ permissions:
 jobs:
   start:
     # Only the owner can start a run: it uses their Claude plan and GitHub access.
+    # In an organisation's repo nobody matches, so this works for personal accounts only.
     if: >-
       ${{ github.event.label.name == 'claude-ready'
       && github.event.issue.state == 'open'
       && github.event.sender.login == github.repository_owner }}
+    # One at a time per issue, so a second run sees that the label is gone.
+    concurrency:
+      group: claude-ready-start-${{ github.event.issue.number }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -84,7 +88,9 @@ jobs:
             *) stop "Claude replied with HTTP $status." ;;
           esac
 
-          gh api -X DELETE "$api/labels/claude-ready" --silent
+          note=
+          gh api -X DELETE "$api/labels/claude-ready" --silent ||
+            note=$'\n\n'"The \`claude-ready\` label couldn't be removed. Please remove it, so a re-run doesn't start a second session."
           session=$(jq -r '.claude_code_session_url // empty' "$RUNNER_TEMP/reply" 2>/dev/null || true)
           [[ $session == https://claude.ai/* ]] || session=https://claude.ai/code
-          say "Claude is [working on this]($session)."
+          say "Claude is [working on this]($session).$note"

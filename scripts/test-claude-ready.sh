@@ -9,7 +9,7 @@ sed '1,/^        run: |$/d; s/^          //' .github/workflows/claude-ready.yml 
 grep -q FIRE_URL "$T/step.sh" || fail "couldn't extract the script"
 mkdir "$T/bin"
 printf '%s\n' '#!/usr/bin/env bash' 'echo "gh $*" >> "$T/log"' \
-  'case "$*" in *DELETE*|*comments*) ;; *) echo "${LABELS-claude-ready}" ;; esac' > "$T/bin/gh"
+  'case "$*" in *DELETE*) exit "${DELETE_RC:-0}" ;; *comments*) ;; *) echo "${LABELS-claude-ready}" ;; esac' > "$T/bin/gh"
 printf '%s\n' '#!/usr/bin/env bash' 'echo "curl $*" >> "$T/log"; cat > "$T/sent"' \
   'while (($#)); do case $1 in -o) o=$2 ;; -H) [[ $2 != @* ]] || cat "${2#@}" > "$T/auth" ;; esac; shift; done' \
   '[[ $STATUS != 000 ]] || exit 28' \
@@ -33,6 +33,9 @@ logged "DELETE repos/octo/demo/issues/12/labels/claude-ready"; logged "(https://
 unlogged "Bearer"; [[ $(<"$T/auth") == "Authorization: Bearer tok" ]] || fail "bad auth header"
 [[ $(jq -r '.text | fromjson | .title, .body, .owner, .issue' "$T/sent") == "$(jq -r '.issue.title, .issue.body, "octo", 12' "$T/event")" ]] || fail "issue text was changed"
 [[ ! -e $T/pwned ]] || fail "issue text was executed"
+
+run 200 DELETE_RC=1; [[ $rc == 0 ]] || fail "a failed label removal should not fail the job"
+logged "(https://claude.ai/code/session_1)"; logged "Please remove it"
 
 run 200 LABELS=bug; [[ $rc == 0 ]] || fail "re-run failed"; unlogged curl
 run 200 FIRE_TOKEN=; [[ $rc == 1 ]] || fail "ran without a token"; unlogged curl; logged "devstd setup octo/demo"
