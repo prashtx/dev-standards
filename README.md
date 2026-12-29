@@ -5,6 +5,7 @@ Defaults for new projects: shared CI, independent Claude PR review, and PR and c
 - `devstd`: the command that sets up, checks and upgrades repos
 - `templates/`: the files it puts in each repo
 - `.github/workflows/`: reusable workflows that project repos call at `@v1`
+- `routine-prompt.md`: the prompt for the routine that turns issues into PRs
 - `plugins/dev-standards/`: the Claude Code skill, which runs `devstd` from `v1`
 
 ## Install
@@ -25,7 +26,7 @@ You also need a review token. Run `claude setup-token` once on a computer and ke
 
 ```sh
 devstd new hello-service --type service   # create a repo and set everything up
-devstd setup hello-service                # merge settings, main protection, review secret
+devstd setup hello-service                # merge settings, main protection, secrets, label
 devstd check hello-service                # show what's missing
 devstd upgrade hello-service              # open a PR with the latest template files
 ```
@@ -34,16 +35,40 @@ Types are `service`, `webapp`, `android` and `ios`. Every command is safe to run
 
 - **New project:** run `devstd new`, then start a Claude Code session on the repo and describe the app.
 - **Existing repo:** run `devstd upgrade REPO --type TYPE`, merge the PR, then run `devstd setup REPO`.
-- **New review token:** run `devstd setup --rotate-token REPO...` with every repo that uses it.
+- **New review token or routine:** run `devstd setup --rotate-token REPO...` or `--rotate-routine REPO...` with every repo that uses it.
 
 `main` can't be protected in private repos on GitHub's free plan. `setup` says so, and does the rest.
 
 ### What `upgrade` changes
 
-- **Replaces** the PR template and the review and PR title workflows.
+- **Replaces** the PR template and the `claude-ready`, review and PR title workflows.
 - **Replaces the marked section** of `AGENTS.md`. Text outside the markers is yours.
 - **Adds** any missing standard file.
 - **Leaves alone** your code, `REVIEW.md`, `CLAUDE.md` and the `ci-*.yml` files.
+
+## Issues to PRs
+
+Add the `claude-ready` label to an issue, and Claude opens a PR for it from a cloud session. The label is removed when the session starts, and a comment links to it.
+
+Set up once:
+
+1. At [claude.ai/code/routines](https://claude.ai/code/routines), create a task named `claude-ready` and paste in [`routine-prompt.md`](routine-prompt.md) as its prompt.
+2. Select your project repos, and remove any connectors it doesn't need.
+3. Choose **API** as the trigger, and save the Fire URL and token in your password manager. The token is shown once.
+
+Then for each repo:
+
+1. Add the repo to the routine on claude.ai.
+2. Run `devstd setup REPO` and paste the URL and token when asked. If the repo predates this feature, run `devstd upgrade REPO` and merge the PR first.
+
+How it behaves:
+
+- **Only you can start it.** The label does nothing when anyone else adds it. In public repos, read an issue before labelling it.
+- **If Claude has questions,** it asks on the issue. Reply and add the label again.
+- **To have it revise its PR,** comment on the issue or PR and add the label to the issue again.
+- **Finished work opens ready,** which starts CI and the review. Unfinished work opens as a draft. Claude never merges.
+- **It uses your Claude plan's limits,** and so does the review. A routine accepts 30 starts an hour.
+- **Changes to `routine-prompt.md`** don't reach claude.ai by themselves. Paste the new version into the routine.
 
 ## The skill
 

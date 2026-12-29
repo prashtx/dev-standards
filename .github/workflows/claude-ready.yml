@@ -1,0 +1,90 @@
+name: Claude ready
+# Starts a Claude Code cloud session for an issue when the repo owner adds the
+# `claude-ready` label. The session runs the routine in routine-prompt.md.
+on:
+  workflow_call:
+    secrets:
+      CLAUDE_ROUTINE_URL:
+        description: The routine's Fire URL
+        required: false
+      CLAUDE_ROUTINE_TOKEN:
+        description: The routine's API token
+        required: false
+permissions:
+  issues: write
+jobs:
+  start:
+    # Only the owner can start a run: it uses their Claude plan and GitHub access.
+    if: >-
+      ${{ github.event.label.name == 'claude-ready'
+      && github.event.issue.state == 'open'
+      && github.event.sender.login == github.repository_owner }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Start a Claude Code session
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIRE_URL: ${{ secrets.CLAUDE_ROUTINE_URL }}
+          FIRE_TOKEN: ${{ secrets.CLAUDE_ROUTINE_TOKEN }}
+        shell: bash
+        # scripts/test-claude-ready.sh runs everything below `run`; keep it last.
+        run: |
+          set -euo pipefail
+          number=$(jq -r .issue.number "$GITHUB_EVENT_PATH")
+          api=repos/$GITHUB_REPOSITORY/issues/$number
+          run_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          say() { gh api "$api/comments" -f body="$1" --silent; }
+          stop() {
+            echo "::error::$1"
+            say "Couldn't start Claude: $1 ([log]($run_url))"$'\n\n'"To try again, remove the \`claude-ready\` label and add it back."
+            exit 1
+          }
+
+          # The label is removed once a session starts, so re-running this job
+          # can't start a second one.
+          labels=$(gh api "$api" --jq '.labels[].name')
+          if ! grep -qx claude-ready <<<"$labels"; then
+            echo "::notice::The label is gone, so a session was already started or the request was withdrawn."
+            exit 0
+          fi
+
+          [[ -n $FIRE_URL && -n $FIRE_TOKEN ]] || stop "this repo isn't connected to a routine. Run \`devstd setup $GITHUB_REPOSITORY\`."
+          # Never send the token anywhere else.
+          [[ $FIRE_URL =~ ^https://api\.anthropic\.com/v1/claude_code/routines/trig_[A-Za-z0-9]+/fire$ ]] ||
+            stop "\`CLAUDE_ROUTINE_URL\` isn't a routine's Fire URL."
+
+          # Send the issue as it was when the owner labelled it, so a later edit by
+          # someone else can't change the task.
+          payload=$(jq '
+            { repository: .repository.full_name, owner: .repository.owner.login,
+              issue: .issue.number, url: .issue.html_url, author: .issue.user.login,
+              title: .issue.title, body: ((.issue.body // "")[:50000]),
+              body_truncated: ((.issue.body // "") | length > 50000) }
+            | {text: tojson}' "$GITHUB_EVENT_PATH")
+
+          # Only a 503 is safe to retry: after a timeout, a session may exist.
+          for attempt in 1 2 3; do
+            status=$(curl -sS --max-time 60 -o "$RUNNER_TEMP/reply" -w '%{http_code}' \
+              -H @<(printf 'Authorization: Bearer %s\n' "$FIRE_TOKEN") \
+              -H 'anthropic-version: 2023-06-01' \
+              -H 'anthropic-beta: experimental-cc-routine-2026-04-01' \
+              -H 'Content-Type: application/json' \
+              --data-binary @- "$FIRE_URL" <<<"$payload") || status=000
+            [[ $status == 503 && $attempt != 3 ]] || break
+            sleep $((attempt * 15))
+          done
+          case $status in
+            200) ;;
+            000) stop "no reply from Claude. A session may have started anyway, so check https://claude.ai/code first." ;;
+            400) stop "the routine is paused, or its API changed." ;;
+            401) stop "the routine's token is wrong or was replaced. Run \`devstd setup --rotate-routine $GITHUB_REPOSITORY\`." ;;
+            404) stop "the routine doesn't exist. Run \`devstd setup --rotate-routine $GITHUB_REPOSITORY\`." ;;
+            429) stop "a Claude usage or hourly limit was reached. Try again later." ;;
+            *) stop "Claude replied with HTTP $status." ;;
+          esac
+
+          gh api -X DELETE "$api/labels/claude-ready" --silent
+          session=$(jq -r '.claude_code_session_url // empty' "$RUNNER_TEMP/reply" 2>/dev/null || true)
+          [[ $session == https://claude.ai/* ]] || session=https://claude.ai/code
+          say "Claude is [working on this]($session)."

@@ -1,0 +1,14 @@
+name: Claude ready
+# Managed by dev-standards: `devstd upgrade` replaces this file.
+on:
+  issues:
+    types: [labeled]
+permissions: {}
+jobs:
+  claude-ready:
+    permissions:
+      issues: write
+    uses: __STANDARDS__/.github/workflows/claude-ready.yml@v1
+    secrets:
+      CLAUDE_ROUTINE_URL: ${{ secrets.CLAUDE_ROUTINE_URL }}
+      CLAUDE_ROUTINE_TOKEN: ${{ secrets.CLAUDE_ROUTINE_TOKEN }}

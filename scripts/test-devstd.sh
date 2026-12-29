@@ -17,20 +17,30 @@ has() { grep -qF -- "$2" <<<"$1" || fail "expected '$2' in: $1"; }
 hasnt() { ! grep -qF -- "$2" <<<"$1" || fail "didn't expect '$2' in: $1"; }
 # Run with no terminal. Puts output in $out and the exit code in $rc.
 run() { rc=0; out=$(setsid -w "$root/devstd" "$@" 2>&1 </dev/null) || rc=$?; }
-# Run in a terminal, typing $1 once the token prompt appears.
+# Run in a terminal. $1 answers the prompts in turn, separated by "|".
 run_tty() {
-  local key=$1; shift; rc=0; : > "$T/tty"
-  { for _ in {1..200}; do ! grep -q "Paste your" "$T/tty" || break; sleep 0.05; done; echo "$key"; } |
-    script -qefc "$root/devstd $*" "$T/tty" >/dev/null 2>&1 || rc=$?
+  local answers; IFS='|' read -ra answers <<<"$1"; shift; rc=0; : > "$T/tty"
+  {
+    n=0
+    for a in "${answers[@]}"; do
+      n=$((n + 1))
+      for _ in {1..200}; do [[ $(grep -cE "Paste|Fire URL" "$T/tty") -lt $n ]] || break; sleep 0.05; done
+      echo "$a"
+    done
+  } | script -qefc "$root/devstd $*" "$T/tty" >/dev/null 2>&1 || rc=$?
   out=$(<"$T/tty")
 }
 want() { [[ $rc == "$1" ]] || fail "exit code $rc, expected $1: $out"; }
 
 # new: everything in one go
-run_tty sk-ant-oat-abc new svc --type service; want 0
+fire=https://api.anthropic.com/v1/claude_code/routines/trig_01Ab/fire
+run_tty "sk-ant-oat-abc|$fire|sk-ant-oat-fire" new svc --type service; want 0
 has "$out" "All set."; hasnt "$out" "sk-ant-oat-abc"
-[[ $(<"$G/svc.git/secret") == sk-ant-oat-abc ]] || fail "wrong secret stored"
+[[ $(<"$G/svc.git/secrets/CLAUDE_CODE_OAUTH_TOKEN") == sk-ant-oat-abc ]] || fail "wrong secret stored"
 hasnt "$(<"$FAKE/log")" "sk-ant-oat-abc"
+hasnt "$out" "sk-ant-oat-fire"; hasnt "$(<"$FAKE/log")" "sk-ant-oat-fire"
+[[ $(<"$G/svc.git/secrets/CLAUDE_ROUTINE_URL")$(<"$G/svc.git/secrets/CLAUDE_ROUTINE_TOKEN") == "${fire}sk-ant-oat-fire" ]] || fail "wrong routine stored"
+has "$(<"$G/svc.git/label")" "name=claude-ready"
 has "$(<"$FAKE/log")" "gh repo create octo/svc --private"
 has "$(git -C "$G/svc.git" log -1 --format=%ae)" "7+octo@users.noreply.github.com"
 hasnt "$(git -C "$G/svc.git" log -1 --format=%B)" "skip ci"
@@ -57,12 +67,18 @@ git init -q --bare -b main "$G/web.git"
 DENY_RULES=1 run new web --type webapp; want 1
 has "$out" "exists and is empty"; has "$out" "NOT protected"; has "$out" "reviews will fail"; has "$out" "devstd setup octo/web"
 has "$(git -C "$G/web.git" log -1 --format=%B)" "[skip ci]"
-run check web; want 1; has "$out" "review secret (devstd setup)"
+run check web; want 1; has "$out" "review secret (devstd setup)"; has "$out" "off      claude-ready"
 
 # one token prompt covers several repos, and --rotate-token replaces it
-run_tty sk-ant-oat-two setup web svc --rotate-token; want 0
-[[ $(<"$G/web.git/secret")$(<"$G/svc.git/secret") == sk-ant-oat-twosk-ant-oat-two ]] || fail "not rotated"
+run_tty "sk-ant-oat-two|" setup web svc --rotate-token; want 0; has "$out" "claude-ready issues are off"
+[[ $(<"$G/svc.git/secrets/CLAUDE_ROUTINE_TOKEN") == sk-ant-oat-fire ]] || fail "routine changed"
+[[ $(<"$G/web.git/secrets/CLAUDE_CODE_OAUTH_TOKEN")$(<"$G/svc.git/secrets/CLAUDE_CODE_OAUTH_TOKEN") == sk-ant-oat-twosk-ant-oat-two ]] || fail "not rotated"
 [[ $(grep -c "Paste your" <<<"$out") == 1 ]] || fail "asked for the token more than once"
+
+# the routine: a bad URL is refused, and one answer covers several repos
+run_tty "https://example.test/trig_1/fire" setup web; want 1; has "$out" "isn't a routine's Fire URL"
+run_tty "$fire|sk-ant-oat-new" setup web svc --rotate-routine; want 0
+[[ $(cat "$G"/{web,svc}.git/secrets/CLAUDE_ROUTINE_TOKEN) == sk-ant-oat-newsk-ant-oat-new ]] || fail "routine not rotated"
 
 # upgrade a repo made before AGENTS.md had markers, with local edits
 w=$T/w; git clone -q "$G/svc.git" "$w"
